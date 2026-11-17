@@ -567,6 +567,26 @@ above). PSScriptAnalyzer note: `Get-Date`, `Get-Volume`, `Optimize-Volume`,
 `Get-WindowsUpdate` etc. are Windows-only and not resolvable on the Linux CI
 linter, which is fine — the default ruleset does not check command existence.
 
+## scripts/nix/update_flake.sh
+
+Runs `nix flake update` for the flake in the current directory and commits the
+resulting `flake.lock` change as `chore(flake): sync YYYY-MM-DD` (today's local
+date). **Never pushes.**
+
+```bash
+cd ~/repos/foo && update_flake.sh
+```
+
+- `-h, --help` — print the usage.
+
+Safety behaviour: only `flake.lock` is committed — other staged/unstaged changes
+are left alone, and no commit is made if the lock didn't change. The script
+exits `1` without doing anything if the current directory has no `flake.nix`,
+isn't in a git repo, has a gitignored `flake.lock`, or already has uncommitted
+`flake.lock` changes.
+
+Requires: `nix` (flakes enabled), `git`.
+
 ## scripts/wsl/copy_to_downloads.sh
 
 Run from inside WSL: copies a file or directory to the Windows user's Downloads
