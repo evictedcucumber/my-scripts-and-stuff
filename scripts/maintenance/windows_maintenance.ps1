@@ -99,19 +99,20 @@
          "no applicable upgrades" result (0x8A15002B) is treated as success.
          winget attempts every package; if some fail (installer reported a
          failure) the pass is recorded as WARN with the number of failed
-         packages. Any other non-zero exit fails that pass.
+         packages. In the user pass, a machine-wide package that fails for
+         lack of Administrator is not counted; the system pass upgrades it.
+         Any other non-zero exit fails that pass.
 
          Packages listed in winget_ignore.txt, next to this script (see
-         winget_ignore.sample.txt), are passed as --exclude and skipped by
-         the upgrade. The file is optional; if it is absent, nothing is
-         excluded on its account.
+         winget_ignore.sample.txt), are pinned ("winget pin add") for the
+         pass, so the upgrade skips them; pins the pass added are removed
+         afterwards, existing pins are left alone. The file is optional; if
+         it is absent, nothing is skipped on its account.
 
          WSL and winget: upgrading the WSL package (Microsoft.WSL) runs
          "wsl --shutdown". The
          up-front confirmation covers a WSL shutdown, so the package is
-         upgraded normally. If this winget build has no --exclude, a
-         configured ignore list is skipped with a warning and the upgrade
-         proceeds anyway.
+         upgraded normally.
 
       4. System file integrity (DISM + SFC)
          "DISM /Online /Cleanup-Image /RestoreHealth" (scans the component
@@ -226,8 +227,8 @@
         de-elevated (runas.exe /trustlevel when the script is elevated). The WSL
         hold-back (only with -SkipWslCompact) also calls wsl.exe (with
         WSL_UTF8=1) to see if a distro is running. Optional winget_ignore.txt
-        next to the script (see winget_ignore.sample.txt) excludes listed
-        package Ids from the upgrade.
+        next to the script (see winget_ignore.sample.txt) skips listed
+        package Ids by pinning them for the run.
       - System file integrity (needs Administrator): DISM and sfc (in-box);
         RestoreHealth may download repair files from Windows Update.
       - Disk Cleanup (needs Administrator): cleanmgr.exe (an optional Feature on
@@ -1285,21 +1286,20 @@ function Test-WslRunning {
     return ($text -notmatch 'no running|no distributions')
 }
 
-function Test-WingetSupportsExclude {
-    # True when this winget build understands "upgrade --exclude" (older ones do
-    # not).
-    param([Parameter(Mandatory)] [string] $Winget)
-    try {
-        $help = & $Winget upgrade --help 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            return $false
-        }
-    }
-    catch {
-        Write-Verbose "Could not read winget upgrade help: $($_.Exception.Message)"
+function Add-WingetPin {
+    # Pins a package so "upgrade --all" skips it (winget has no --exclude).
+    # True only when this call created the pin; an existing pin or a package
+    # that is not installed gives $false.
+    param(
+        [Parameter(Mandatory)] [string] $Winget,
+        [Parameter(Mandatory)] [string] $Id
+    )
+    $pins = & $Winget pin list --id $Id --exact --accept-source-agreements --disable-interactivity 2>$null
+    if (($pins -join "`n") -match [regex]::Escape($Id)) {
         return $false
     }
-    return (($help -join "`n") -match '--exclude')
+    & $Winget pin add --id $Id --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Get-WingetIgnoreList {
@@ -1368,15 +1368,14 @@ function Invoke-WingetUpgrade {
         Write-Output "WSL is running and a WSL shutdown was approved for this run - Microsoft.WSL is not held back."
     }
 
+    # Ignored packages are pinned for the run; pins that already existed stay.
+    $addedPins = [System.Collections.Generic.List[string]]::new()
     if ($configIgnoreList.Count -gt 0) {
-        if (Test-WingetSupportsExclude -Winget $winget) {
-            foreach ($id in $configIgnoreList) {
-                $wingetArgs += @('--exclude', $id)
+        Write-Output "Skipping configured package(s) ($ignoreFile): $($configIgnoreList -join ', ')"
+        foreach ($id in $configIgnoreList) {
+            if (Add-WingetPin -Winget $winget -Id $id) {
+                $addedPins.Add($id)
             }
-            Write-Output "Excluding configured package(s) ($ignoreFile): $($configIgnoreList -join ', ')"
-        }
-        else {
-            Write-Warning "This winget build has no --exclude; the configured ignore list ($($configIgnoreList -join ', ')) will not be applied this run."
         }
     }
 
@@ -1384,12 +1383,23 @@ function Invoke-WingetUpgrade {
     # Tee so the output still shows in the window / transcript while we keep a
     # copy to count per-package failures from.
     $wingetOutput = $null
-    & $winget @wingetArgs | Tee-Object -Variable wingetOutput
-    $code = $LASTEXITCODE
+    try {
+        & $winget @wingetArgs | Tee-Object -Variable wingetOutput
+        $code = $LASTEXITCODE
+    }
+    finally {
+        foreach ($id in $addedPins) {
+            & $winget pin remove --id $id --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Could not remove the temporary pin for $id; remove it with: winget pin remove --id $id"
+            }
+        }
+    }
 
-    # 0x8A15002B / -1978335189 = APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE:
-    # there was nothing to upgrade.
+    # 0x8A15002B: nothing to upgrade. 0x8A15005F: a package needs an install
+    # location, and winget stops before upgrading anything.
     $noApplicableUpgrades = -1978335189
+    $installLocationRequired = -1978335137
     if ($code -eq 0) {
         $script:StepDetail = "winget upgrades applied"
         return
@@ -1398,14 +1408,30 @@ function Invoke-WingetUpgrade {
         $script:StepDetail = "nothing to upgrade"
         return
     }
+    if ($code -eq $installLocationRequired) {
+        throw "winget upgraded nothing: a package needs an install location (named above). Add its Id to $ignoreFile."
+    }
 
     # winget attempts every package before exiting non-zero, so a failure is
     # per-package, not the pass as a whole: count the packages whose installer
     # reported failure and record the step as WARN rather than aborting it.
-    $failedCount = @($wingetOutput | Where-Object { "$_" -match 'installer failed with exit code' }).Count
+    $failures = @($wingetOutput | Where-Object { "$_" -match 'installer failed with exit code' })
+    # The user pass also sees machine-wide installs it cannot upgrade: access
+    # denied (0x80070005, logged as 2147942405) or 0x80073D28 (needs admin).
+    # The system pass upgrades those, so they are not failures here.
+    $needsAdmin = @()
+    if ($Scope -eq 'User') {
+        $needsAdmin = @($failures | Where-Object { "$_" -match 'exit code:\s*(2147942405|0x80070005|0x80073d28)\b' })
+    }
+    $failedCount = $failures.Count - $needsAdmin.Count
+    $adminNote = if ($needsAdmin.Count -gt 0) { "; $($needsAdmin.Count) need Administrator, left for the system pass" } else { '' }
     if ($failedCount -gt 0) {
         $script:StepStatus = 'WARN'
-        $script:StepDetail = "$failedCount package upgrade(s) failed; the rest were attempted"
+        $script:StepDetail = "$failedCount package upgrade(s) failed; the rest were attempted$adminNote"
+        return
+    }
+    if ($needsAdmin.Count -gt 0) {
+        $script:StepDetail = "winget upgrades applied$adminNote"
         return
     }
 

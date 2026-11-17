@@ -467,16 +467,18 @@ each starting when the previous one has fully finished:
    `--accept-source-agreements --accept-package-agreements
    --disable-interactivity`. winget's "no applicable upgrades" result
    (`0x8A15002B`) counts as success; if some packages fail to upgrade, the rest are still attempted and the pass is recorded as `WARN` with the failed-package count; any other non-zero exit fails that pass.
-   Packages listed in `winget_ignore.txt`, next to the script, are
-   `--exclude`d from the upgrade — copy
+   In the user pass, a machine-wide package that fails for lack of
+   Administrator isn't counted, since the system pass upgrades it.
+   Packages listed in `winget_ignore.txt`, next to the script, are pinned
+   (`winget pin add`) for the pass so the upgrade skips them; pins the pass
+   added are removed afterwards and existing pins are left alone — copy
    [`winget_ignore.sample.txt`](scripts/maintenance/winget_ignore.sample.txt)
    to `winget_ignore.txt` (same folder) and list one winget package `Id` per
    line (`#` comments and blank lines allowed); the file is optional and
-   nothing is excluded on its account if it's absent.
+   nothing is skipped on its account if it's absent.
    WSL and winget: upgrading `Microsoft.WSL` runs `wsl --shutdown`. Because
    the up-front confirmation already covers a WSL shutdown, the package is
-   upgraded normally. On a winget too old for `--exclude`, a configured ignore
-   list is skipped with a warning (the upgrade proceeds).
+   upgraded normally.
 4. **System file integrity** — `DISM /Online /Cleanup-Image /RestoreHealth`
    (scans the component store and repairs it only if damaged), then
    `sfc /scannow`. The sfc outcome is read from the `[SR]` entries in `CBS.log`
