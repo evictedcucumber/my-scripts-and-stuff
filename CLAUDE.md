@@ -22,8 +22,6 @@ scripts/
       sync_craft_forks.sh   # clones/syncs every repo in the apps and libs GitHub star lists (forks synced to upstream on GitHub + locally), then cross-builds each app's main binary and each library repo for Linux/Windows (cargo git deps served from the local clones/forks, Cargo.lock untouched) and releases the apps on the Zezura-Archive org forks
   maintenance/
     windows_maintenance.ps1   # Windows Update + winget + DISM/SFC + Disk Cleanup + WSL disk compaction + health check + defrag + Defender + driver updates; no options - confirms once up front then runs unattended, each step in its own window, self-elevates via UAC
-  nix/
-    update_flakes.sh     # nix flake update + "chore(flake): sync YYYY-MM-DD" commit for every flake under ~/repos (no push)
   wsl/
     attach_yubikey.ps1                 # attaches a YubiKey to WSL via usbipd-win
     copy_to_downloads.sh               # copies a WSL file/dir to the Windows user's Downloads folder
