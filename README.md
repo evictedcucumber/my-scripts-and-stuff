@@ -585,7 +585,10 @@ exits `1` without doing anything if the current directory has no `flake.nix`,
 isn't in a git repo, has a gitignored `flake.lock`, or already has uncommitted
 `flake.lock` changes.
 
-Requires: `nix` (flakes enabled), `git`.
+If the lock changed and your shell has a direnv environment loaded, the script
+runs `direnv reload` so the shell picks up the new lock at the next prompt.
+
+Requires: `nix` (flakes enabled), `git`; `direnv` (optional).
 
 ## scripts/wsl/copy_to_downloads.sh
 

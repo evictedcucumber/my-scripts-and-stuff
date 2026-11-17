@@ -10,6 +10,8 @@
 # git repo, has a gitignored flake.lock, or already has uncommitted changes to
 # flake.lock (so the sync commit never swallows unrelated work). Only
 # flake.lock is committed; other staged or unstaged changes are left alone.
+# If the lock changed and the calling shell has a direnv environment loaded,
+# runs `direnv reload` so it picks up the new lock.
 #
 # Usage:
 #   update_flake.sh [options]
@@ -17,7 +19,7 @@
 # Options:
 #   -h, --help   Show this help.
 #
-# Requirements: nix (with flakes enabled), git
+# Requirements: nix (with flakes enabled), git; direnv (optional)
 #
 set -euo pipefail
 
@@ -79,6 +81,12 @@ nix flake update
 if [[ -z "$(git status --porcelain -- flake.lock)" ]]; then
   echo "Already up to date; nothing to commit."
   exit 0
+fi
+
+if [[ -n "${DIRENV_DIR:-}" ]] && command -v direnv >/dev/null 2>&1; then
+  if ! direnv reload; then
+    echo "Warning: 'direnv reload' failed." >&2
+  fi
 fi
 
 git add -- flake.lock
