@@ -3,7 +3,8 @@
 # github_backup.sh
 #
 # Backs up all GitHub repos owned by one or more users/orgs (public and
-# private, see OWNERS below) into a single 7z archive, with each owner's repos
+# private, see OWNERS below) into a single password-encrypted 7z archive
+# (prompted for at the start), with each owner's repos
 # in their own top-level <owner>/ folder. Creates normal, browsable
 # repositories with working trees and full .git history. All branches are
 # fetched and local branches are created for every remote branch so the backup
@@ -28,15 +29,11 @@
 #                       directory). Created if missing.
 #   GH_BACKUP_IGNORE    Extra "owner/name" repos to skip, space- or
 #                       newline-separated, appended to IGNORE_LIST below.
-#   GH_BACKUP_PASSWORD  If set, encrypts the archive (7z -mhe=on). 7z takes the
-#                       password as a -p... command-line argument, so it is
-#                       visible to other local users via `ps` while 7z runs;
-#                       only use this on a trusted host.
 #
 # All git traffic goes over HTTPS using gh's credentials (never SSH), whatever
 # gh's git_protocol setting is.
 #
-# Requirements: gh (authenticated), git, 7z, jq
+# Requirements: gh (authenticated), git, 7z, jq, setsid (util-linux)
 #
 set -euo pipefail
 
@@ -49,8 +46,9 @@ usage() {
 Usage: github_backup.sh [-h|--help]
 
 Back up every GitHub repo owned by each of OWNERS into a single 7z archive,
-one <owner>/ folder per owner. Configured through environment variables, not
-arguments.
+one <owner>/ folder per owner. Prompts for a password and encrypts the archive
+(contents and file names) with it. Configured through environment variables,
+not arguments.
 
 Environment:
   OWNERS              GitHub users/orgs to back up, space/newline separated
@@ -58,8 +56,6 @@ Environment:
   OWNER               Single owner; used only when OWNERS is unset.
   OUTPUT_DIR          Where the archive is written (default: current directory).
   GH_BACKUP_IGNORE    Extra "owner/name" repos to skip (space/newline separated).
-  GH_BACKUP_PASSWORD  Encrypt the archive with this password. Visible in the
-                      process list while 7z runs; use on a trusted host only.
 
 Exits 1 if any repo failed; the archive is still created from the rest.
 
@@ -132,16 +128,11 @@ OUTPUT_DIR="${OUTPUT_DIR:-$PWD}"
 TIMESTAMP="$(date -u +%Y%m%d-%H%M%SZ)"
 ARCHIVE_NAME="github-backup-${TIMESTAMP}.7z"
 
-# Optional archive password. NOTE: 7z takes the password as a command-line
-# argument (-p...), so while 7z runs it is visible to other local users via
-# `ps`. p7zip offers no stdin/env alternative; only run this on a trusted host.
-ARCHIVE_PASSWORD="${GH_BACKUP_PASSWORD:-}"
-
 # ---------------------------------------------------------------------------
 # Sanity checks
 # ---------------------------------------------------------------------------
 
-for cmd in gh git 7z jq; do
+for cmd in gh git 7z jq setsid; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Error: required command '$cmd' not found in PATH." >&2
     exit 1
@@ -168,6 +159,35 @@ if [[ -e "$ARCHIVE_PATH" ]]; then
   echo "Error: archive already exists: $ARCHIVE_PATH" >&2
   exit 1
 fi
+
+# ---------------------------------------------------------------------------
+# Archive password (asked up front, before the slow clone loop)
+# ---------------------------------------------------------------------------
+
+if ! IFS= read -r -s -p "Archive password: " ARCHIVE_PASSWORD </dev/tty; then
+  echo >&2
+  echo "Error: could not read the archive password (no terminal?)." >&2
+  exit 1
+fi
+echo >&2
+
+if ! IFS= read -r -s -p "Confirm password: " password_confirm </dev/tty; then
+  echo >&2
+  echo "Error: could not read the password confirmation." >&2
+  exit 1
+fi
+echo >&2
+
+if [[ -z "$ARCHIVE_PASSWORD" ]]; then
+  echo "Error: the archive password must not be empty." >&2
+  exit 1
+fi
+
+if [[ "$ARCHIVE_PASSWORD" != "$password_confirm" ]]; then
+  echo "Error: the passwords do not match." >&2
+  exit 1
+fi
+unset password_confirm
 
 # ---------------------------------------------------------------------------
 # Git transport: always HTTPS, authenticated by gh
@@ -497,21 +517,20 @@ fi
 echo
 echo "Creating archive: $ARCHIVE_PATH"
 
-CREATE_ARGS=(a -t7z -mx=9)
-VERIFY_ARGS=(t)
-
-if [[ -n "$ARCHIVE_PASSWORD" ]]; then
-  CREATE_ARGS+=("-p${ARCHIVE_PASSWORD}" -mhe=on)
-  VERIFY_ARGS+=("-p${ARCHIVE_PASSWORD}")
-fi
-
-if ! (cd -- "$WORKDIR" && 7z "${CREATE_ARGS[@]}" "$ARCHIVE_PATH" .); then
+# 7z reads the password from stdin rather than a -p<password> argument, so it
+# never shows in the process list. setsid detaches 7z from the terminal, which
+# it would otherwise prompt on instead of reading stdin. 7z asks twice on create.
+if ! (
+  cd -- "$WORKDIR" &&
+    printf '%s\n' "$ARCHIVE_PASSWORD" "$ARCHIVE_PASSWORD" |
+    setsid -w 7z a -t7z -mx=9 -mhe=on -p "$ARCHIVE_PATH" .
+); then
   echo "Error: failed to create archive: $ARCHIVE_PATH" >&2
   exit 1
 fi
 
 echo "Verifying archive..."
-if ! 7z "${VERIFY_ARGS[@]}" "$ARCHIVE_PATH" >/dev/null; then
+if ! printf '%s\n' "$ARCHIVE_PASSWORD" | setsid -w 7z t "$ARCHIVE_PATH" >/dev/null; then
   echo "Error: archive failed verification: $ARCHIVE_PATH" >&2
   exit 1
 fi

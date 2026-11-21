@@ -45,9 +45,12 @@ owner's repos in their own top-level `<owner>/` folder (e.g.
 `evictedcucumber/foo/`, `Zezura-Archive/bar/`). For each repo: clones it,
 force-fetches all tags, checks out submodules, and creates local tracking
 branches for every remote branch, so the resulting archive is a self-contained,
-browsable set of working trees — not a bare mirror. After creation the archive
-is verified (`7z t`) and `chmod 600`ed; the run aborts up front if the target
-archive already exists, and errors out if *every* repo fails. If only *some*
+browsable set of working trees — not a bare mirror. It prompts for a password
+at the start (entered twice, must not be empty) and encrypts the archive's
+contents and file names with it (`7z -mhe=on`); the password goes to `7z` on
+stdin, never on the command line. After creation the archive is verified
+(`7z t`) and `chmod 600`ed; the run aborts up front if the target archive
+already exists, and errors out if *every* repo fails. If only *some*
 repos fail, the archive is still created from the rest, the failures are listed
 on stderr, and the script **exits 1** so an incomplete backup is never mistaken
 for a good one.
@@ -72,7 +75,8 @@ problem at once, if any check fails:
   missing. (Your personal private count is only checked if GitHub exposes it
   to the token.)
 
-Requires: `gh` (authenticated — `gh auth status`), `git`, `7z`, `jq`.
+Requires: `gh` (authenticated — `gh auth status`), `git`, `7z`, `jq`,
+`setsid` (util-linux), and a terminal for the password prompt.
 
 Config: `DEFAULT_OWNERS` and `IGNORE_LIST` sit at the top of the script;
 everything else is an env var.
@@ -88,9 +92,6 @@ everything else is an env var.
 - `GH_BACKUP_IGNORE` — env var; extra `"owner/name"` entries (space/newline
   separated) appended to `IGNORE_LIST`.
 - `OUTPUT_DIR` — env var, defaults to `$PWD`.
-- `GH_BACKUP_PASSWORD` — env var; if set, encrypts the archive (`7z -mhe=on`) and
-  also hides file names/metadata. Passed to `7z` as `-p...`, so it is briefly
-  visible in the process list — only use on a trusted host.
 
 ### Git transport (HTTPS via gh, never SSH)
 
