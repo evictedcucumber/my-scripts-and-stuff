@@ -28,6 +28,7 @@
           p7zip
           powershell
           shellcheck
+          util-linux
         ];
         shellHook = ''
           lefthook install
