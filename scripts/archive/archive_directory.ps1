@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Compresses the contents of a directory into a maximum-compression 7-Zip
-    archive placed in the current user's Downloads folder, named YYYY-MM-DD.7z.
+    Compresses the contents of a directory into a maximum-compression,
+    password-encrypted 7-Zip archive placed in the current user's Downloads
+    folder, named YYYY-MM-DD.7z.
 
 .DESCRIPTION
     Recursively archives the contents of the given directory - names are stored
@@ -9,6 +10,10 @@
     the archive root, not "foo\bar\baz" - into a .7z file using 7-Zip's
     strongest lossless settings: LZMA2, ultra level (-mx=9), maximum fast bytes
     (-mfb=273), a large dictionary, a solid archive, and sort-by-type.
+
+    Prompts for a password (twice, must not be empty) and encrypts the
+    archive's contents and file names with it (-mhe=on). The password is
+    passed to 7-Zip on stdin, never on the command line.
 
     The archive is written to the user's Downloads folder - resolved from the
     Downloads known-folder registry entry, falling back to
@@ -202,6 +207,8 @@ if (Test-Path -LiteralPath $archivePath) {
 
 # Strongest lossless 7z settings: LZMA2, ultra level, max fast bytes, large
 # dictionary, solid archive, sort-by-type, and compress files open for writing.
+# -p with no value makes 7-Zip read the password from stdin as UTF-8
+# (-sccUTF-8), and -mhe=on encrypts the file names too.
 $sevenZipArgs = @(
     'a'
     '-t7z'
@@ -213,6 +220,9 @@ $sevenZipArgs = @(
     '-mqs=on'
     '-ssw'
     '-bsp1'
+    '-mhe=on'
+    '-sccUTF-8'
+    '-p'
     '--'
     $archivePath
     $sourceSpec
@@ -227,6 +237,20 @@ if (-not $PSCmdlet.ShouldProcess($archivePath, "Create 7-Zip archive of $sourceP
     return
 }
 
+$securePassword = Read-Host -Prompt 'Archive password' -AsSecureString
+$secureConfirm = Read-Host -Prompt 'Confirm password' -AsSecureString
+$password = [System.Net.NetworkCredential]::new('', $securePassword).Password
+
+if (-not $password) {
+    Write-Error 'The archive password must not be empty.'
+    exit 1
+}
+
+if ($password -cne [System.Net.NetworkCredential]::new('', $secureConfirm).Password) {
+    Write-Error 'The passwords do not match.'
+    exit 1
+}
+
 if (-not (Test-Path -LiteralPath $DestinationDirectory)) {
     try {
         New-Item -ItemType Directory -Path $DestinationDirectory -Force | Out-Null
@@ -237,7 +261,9 @@ if (-not (Test-Path -LiteralPath $DestinationDirectory)) {
     }
 }
 
-& $sevenZip @sevenZipArgs
+# UTF-8 without a BOM, so non-ASCII passwords reach 7-Zip intact.
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$password | & $sevenZip @sevenZipArgs
 $exitCode = $LASTEXITCODE
 
 if ($exitCode -eq 1) {

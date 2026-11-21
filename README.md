@@ -8,11 +8,13 @@ follow are in [docs/standards/](docs/standards/README.md).
 ## scripts/archive/archive_directory.ps1
 
 Windows-side helper that recursively compresses a directory's contents into a
-single `.7z` archive using 7-Zip's strongest lossless settings (LZMA2, `-mx=9`,
+single password-encrypted `.7z` archive using 7-Zip's strongest lossless settings (LZMA2, `-mx=9`,
 `-mfb=273`, a large dictionary, solid, sort-by-type) and drops it in the current
 user's Downloads folder as `YYYY-MM-DD.7z` (today's local date). Names are stored
 relative to the directory, so archiving `C:\projects\foo` puts `bar\baz` at the
-archive root, not `foo\bar\baz`.
+archive root, not `foo\bar\baz`. It prompts for the password (twice, must
+not be empty) and encrypts the contents and file names with it (`-mhe=on`); the
+password goes to 7-Zip on stdin, never on the command line.
 
 ```powershell
 # archives the contents of C:\projects\foo -> %USERPROFILE%\Downloads\2026-09-05.7z
