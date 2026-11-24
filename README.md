@@ -595,6 +595,83 @@ runs `direnv reload` so the shell picks up the new lock at the next prompt.
 
 Requires: `nix` (flakes enabled), `git`; `direnv` (optional).
 
+## scripts/setup/windows_setup.ps1
+
+Windows-side script that sets up and configures a host from lists in the
+configuration section at the top of the script:
+
+- `$WindowsFeatures` / `$DisabledWindowsFeatures` — optional features to
+  enable (WSL, Hyper-V, Sandbox, .NET 3.5, ...) or disable (Recall). Features
+  in neither list are left alone.
+- `$WingetPackages` — packages to install. Installed packages are never
+  upgraded (`winget install --no-upgrade`); upgrades are
+  `windows_maintenance.ps1`'s job.
+- `$RegistrySettings` / `$RemovedRegistryValues` — registry values to set or
+  delete. `HKCU` entries apply to the account running the script.
+- `$ServiceStartupTypes` — service startup types (`Automatic` / `Manual` /
+  `Disabled`). Running services aren't stopped or started; the type applies
+  from the next boot.
+- `$RemovedAppxPackages` — app packages to remove for all users.
+- `$WindowsUpdateTaskPaths` — scheduled task folders whose disabled tasks are
+  enabled.
+- `$AdobeBlockListUrl` / `$AdobeBlockListSha256` — the Adobe URL block list,
+  pinned to one commit and hash-checked.
+
+These lists, plus fixed steps (remove the CoreAI package, IPv6 unbound from
+every adapter, Teredo off, Adobe hosts block, Razer auto-install blocked,
+previous right-click menu, hibernation off, Store recommended search results
+off, Explorer folder type discovery off, temp folders emptied), are a port of WinUtil's settings in use
+(`config/tweaks.json` at commit `70c23c8`): the Essential and Advanced Tweaks,
+the Customize Preferences toggles, and the Recommended Windows Update profile.
+Deliberate differences:
+
+- `EnableActivityFeed` is `0` (WinUtil's `1` turns the feed on).
+- `SharedAccess` is `Manual`, not `Disabled` (Disabled breaks Hyper-V Default
+  Switch NAT).
+- Defender's sample submission is left alone.
+- IPv6: `DisabledComponents` is `0x21` (prefer IPv4, tunnels off) rather
+  than IPv6 Disable's `0xFF`, which Microsoft advises against; IPv6 is still
+  unbound from every adapter.
+- Settings Home Page relies on the machine-wide `SettingsPageVisibility` that
+  Windows AI sets (`hide:aicomponents`) instead of a second, per-user value.
+- The Adobe list is pinned and hash-checked, only `0.0.0.0 <domain>` lines
+  are accepted, and it lives in one marked block in `hosts` that each run
+  replaces.
+- Windows Update keeps installing updates automatically (`AUOptions` is
+  deleted; WinUtil sets download-and-notify), with feature updates deferred
+  365 days, quality updates 4 days, and drivers excluded.
+- Copilot is removed as an app package only, and Explorer isn't restarted.
+
+After the WinUtil port, it applies O&O ShutUp10++ settings: it downloads the
+latest `OOSU10.exe` (`$ShutUp10Url`), runs it only if its Authenticode
+signature is valid and from O&O Software GmbH, and imports
+[configs/ooshutup10/ooshutup10.cfg](configs/ooshutup10/ooshutup10.cfg) with
+`/quiet` and no restore point (`/nosrp`). The exe is deleted afterwards. To change the settings, set them in
+O&O ShutUp10++ and replace that file with **File → Export settings…**.
+
+Two steps delete data: emptying `%TEMP%` and `%SystemRoot%\Temp` (every run,
+skipping files in use), and the first run's Explorer step, which resets every
+folder's saved view.
+
+It's idempotent, meant to be re-run now and then to put back anything missing:
+each run only changes what differs from the lists. A step with nothing listed
+is skipped. Steps are independent, an `OK` / `FAIL` / `SKIP` summary is printed
+at the end, and the script exits non-zero if any step failed. It never
+reboots or restarts Explorer, but warns when a restart is needed.
+
+```powershell
+# from an elevated Windows PowerShell prompt
+.\scripts\setup\windows_setup.ps1
+```
+
+- Supports `-WhatIf` / `-Confirm` (changes nothing under `-WhatIf`).
+
+Requires: Windows 10/11 (Pro or above for Hyper-V and Sandbox), Windows
+PowerShell 5.1 (the Appx module is unreliable under PowerShell 7),
+Administrator, winget (App Installer) for the package step, internet access
+for the Adobe block list and O&O ShutUp10++, and this repo's
+`configs/ooshutup10/` beside `scripts/`.
+
 ## scripts/wsl/copy_to_downloads.sh
 
 Run from inside WSL: copies a file or directory to the Windows user's Downloads
