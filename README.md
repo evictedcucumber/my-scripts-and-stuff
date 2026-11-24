@@ -638,9 +638,24 @@ Deliberate differences:
   are accepted, and it lives in one marked block in `hosts` that each run
   replaces.
 - Windows Update keeps installing updates automatically (`AUOptions` is
-  deleted; WinUtil sets download-and-notify), with feature updates deferred
-  365 days, quality updates 4 days, and drivers excluded.
+  deleted; WinUtil sets download-and-notify), with quality updates deferred
+  4 days and drivers allowed. Instead of deferring feature updates, the
+  installed feature version is pinned (quality updates continue until it
+  reaches end of service).
 - Copilot is removed as an app package only, and Explorer isn't restarted.
+
+Hardening, from the "Hardening" registry values, `$AsrRules`,
+`$AuditSubcategories`, `$PrivateNetworkInterfaces` and `$DohServers`: UAC
+consent on the secure desktop, SmartScreen, LLMNR / mDNS / NetBIOS broadcast
+lookups off, NTLMv2 only, LSA protection (`RunAsPPL`, UEFI-locked: undoing it
+needs Microsoft's LSA Protected Process Opt-out tool), audit policy and script
+block logging, AutoRun and Remote Assistance off, Defender ASR rules and
+network/cloud protection, a 14-character minimum password with lockout after
+10 attempts, SMB client signing and encryption, firewall logging with all
+inbound blocked on the Public profile, Windows Script Host off, the `sshd` and
+`LanmanServer` services disabled, and Cloudflare DNS over HTTPS on every
+physical adapter. Several need a restart. Disabling Windows Script Host breaks
+`scripts/wsl/register_yubikey_attach_task.ps1`'s `wscript` wrapper.
 
 After the WinUtil port, it applies O&O ShutUp10++ settings: it downloads the
 latest `OOSU10.exe` (`$ShutUp10Url`), runs it only if its Authenticode

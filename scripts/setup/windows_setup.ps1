@@ -57,17 +57,49 @@
       15. Explorer folder type discovery - Disable: deletes the saved folder
           views (Bags, BagMRU) and sets one generic view for every folder.
           Destructive the first time: every folder's saved view is reset.
-      16. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
+      16. Defender attack surface reduction rules - Set: adds each rule in
+          $AsrRules (block or audit) with Add-MpPreference, which merges into
+          the existing list, then reads them back (Tamper Protection can stop
+          a change silently).
+      17. Defender network and cloud protection - Set: network protection on,
+          cloud block level High, cloud extended timeout 50 s; a stricter
+          existing value is kept.
+      18. Password policy - Set: minimum length 14, lockout threshold 10; a
+          stricter existing value is kept.
+      19. Audit policy - Set: turns on the auditing in $AuditSubcategories
+          where it is missing; existing auditing is never reduced.
+      20. SMB client hardening - Set: requires signing and encryption and
+          blocks NTLM on the SMB client.
+      21. Firewall hardening - Set: logs blocked traffic (16 MB) on every
+          profile, blocks all inbound on the Public profile, and sets the
+          interfaces in $PrivateNetworkInterfaces to Private.
+      22. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers, sets
+          them as the IPv4 DNS servers of every physical adapter, and turns
+          DoH on per adapter.
+      23. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
           from $ShutUp10Url, runs it only if O&O Software GmbH's signature
           is valid, imports $ShutUp10ConfigPath with /quiet and no restore
           point (/nosrp), then deletes it.
-      17. Temporary files - Remove: deletes the contents of %TEMP% and
+      24. Temporary files - Remove: deletes the contents of %TEMP% and
           %SystemRoot%\Temp on every run, skipping files in use.
 
     Idempotent: meant to be re-run now and then to put back anything missing.
     Each run only changes what differs from the configuration; everything
-    else is left alone. Steps 11, 13, 14, 16 and 17 run every time, but leave
+    else is left alone. Steps 11, 13, 14, 23 and 24 run every time, but leave
     the same end state.
+
+    Hardening (the "Hardening" registry values and steps 16-22) has side
+    effects worth knowing:
+    - RunAsPPL (LSA protection) is UEFI-locked once active; undoing it needs
+      Microsoft's LSA Protected Process Opt-out tool. It and several others
+      need a restart.
+    - The Public network profile blocks all inbound connections.
+    - Physical adapters' DNS is set to Cloudflare (1.1.1.1, 1.0.0.1) over
+      HTTPS, with no fallback to plain UDP.
+    - Windows Script Host is disabled (wscript/cscript), and the sshd and
+      Server (LanmanServer) services are disabled.
+    - Windows Update is pinned to the installed feature version (quality
+      updates and drivers still install until that version ends service).
 
 .EXAMPLE
     .\windows_setup.ps1
@@ -154,10 +186,21 @@ $WingetPackages = @(
 # - The Adobe block list is pinned and hash-checked, and kept in one marked
 #   hosts block instead of being appended on every run.
 # - Windows Update installs updates automatically: AUOptions is deleted
-#   (WinUtil sets 3, download and notify). The localhost WSUS cleanup and the
-#   UsoSvc start are left out.
+#   (WinUtil sets 3, download and notify). Drivers are allowed through Windows
+#   Update (the driver-search and ExcludeWUDrivers values are deleted, and the
+#   Razer tweak's SearchOrderConfig is 1, not 0). Feature updates aren't
+#   deferred 365 days; the current feature version is pinned instead. The
+#   localhost WSUS cleanup and the UsoSvc start are left out.
 # - Copilot is removed as an app package only (no winget uninstall).
 # - Explorer isn't restarted; sign out or restart to see Explorer changes.
+
+# Feature version to pin Windows Update to: the one installed now.
+$CurrentVersionKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$TargetReleaseVersionInfo = [string](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'DisplayVersion')
+$TargetProductVersion = 'Windows 10'
+if ([int](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'CurrentBuildNumber') -ge 22000) {
+    $TargetProductVersion = 'Windows 11'
+}
 
 # Registry values to set: @{ Path = 'HKCU:\...'; Name = '...'; Value = ...; Type = 'DWord' }
 # Type is a Microsoft.Win32.RegistryValueKind name (String, DWord, QWord, ...).
@@ -238,8 +281,9 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'WalletDonationEnabled'; Value = 0; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'DefaultBrowserSettingsCampaignEnabled'; Value = 0; Type = 'DWord' }
 
-    # Razer Software Auto-Install - Disable (plus the Installer\Razer folder, below)
-    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'; Name = 'SearchOrderConfig'; Value = 0; Type = 'DWord' }
+    # Razer Software Auto-Install - Disable (plus the Installer\Razer folder, below); SearchOrderConfig 1 is
+    # the Windows default, so device install can still find drivers on Windows Update
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'; Name = 'SearchOrderConfig'; Value = 1; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Installer'; Name = 'DisableCoInstallers'; Value = 1; Type = 'DWord' }
 
     # Storage Sense - Disable
@@ -325,18 +369,65 @@ $RegistrySettings = @(
 
     # --- Windows Update: Recommended ---
 
-    # Drivers: no driver metadata or driver search through Windows Update, no drivers in quality updates.
+    # Drivers still come through Windows Update; this only blocks manufacturer apps and icons.
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata'; Name = 'PreventDeviceMetadataFromNetwork'; Value = 1; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontPromptForWindowsUpdate'; Value = 1; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontSearchWindowsUpdate'; Value = 1; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DriverUpdateWizardWuSearchEnabled'; Value = 0; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ExcludeWUDriversInQualityUpdate'; Value = 1; Type = 'DWord' }
-    # Defer feature updates 365 days and quality updates 4 days.
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferFeatureUpdates'; Value = 1; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferFeatureUpdatesPeriodInDays'; Value = 365; Type = 'DWord' }
+    # Stay on the current feature version (still gets quality updates) until it reaches end of
+    # service, then Windows moves it on. Feature deferrals are ignored while a version is pinned.
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'TargetReleaseVersion'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ProductVersion'; Value = $TargetProductVersion; Type = 'String' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'TargetReleaseVersionInfo'; Value = $TargetReleaseVersionInfo; Type = 'String' }
+    # Defer quality updates 4 days.
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferQualityUpdates'; Value = 1; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferQualityUpdatesPeriodInDays'; Value = 4; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'AUPowerManagement'; Value = 0; Type = 'DWord' }
+
+    # --- Hardening ---
+
+    # UAC: consent prompt without credentials, on the secure desktop
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'; Name = 'ConsentPromptBehaviorAdmin'; Value = 2; Type = 'DWord' }
+
+    # SmartScreen: on, warn before running
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableSmartScreen'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'ShellSmartScreenLevel'; Value = 'Warn'; Type = 'String' }
+
+    # Name resolution: LLMNR, mDNS and NetBIOS broadcast lookups off (NetBIOS P-node = point-to-point only)
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'EnableMulticast'; Value = 0; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters'; Name = 'NodeType'; Value = 2; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'; Name = 'EnableMDNS'; Value = 0; Type = 'DWord' }
+
+    # DNS over HTTPS: allowed (2); 3 = require would break a VPN's own DNS server
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'DoHPolicy'; Value = 2; Type = 'DWord' }
+
+    # LSA: NTLMv2 only, protected process (UEFI-locked: undoing it needs Microsoft's LSA Protected
+    # Process Opt-out tool), legacy audit policy overridden by the subcategory settings
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'LmCompatibilityLevel'; Value = 5; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'RunAsPPL'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'SCENoApplyLegacyAuditPolicy'; Value = 1; Type = 'DWord' }
+
+    # Auditing: command line in process creation events, Security log 192 MB (value in KB)
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'; Name = 'ProcessCreationIncludeCmdLine_Enabled'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security'; Name = 'MaxSize'; Value = 196608; Type = 'DWord' }
+
+    # PowerShell script block logging (Windows PowerShell and PowerShell 7)
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging'; Name = 'EnableScriptBlockLogging'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging'; Name = 'EnableScriptBlockLogging'; Value = 1; Type = 'DWord' }
+
+    # AutoRun / AutoPlay off on every drive type
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoDriveTypeAutoRun'; Value = 255; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoAutorun'; Value = 1; Type = 'DWord' }
+
+    # Remote Assistance off
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Name = 'fAllowToGetHelp'; Value = 0; Type = 'DWord' }
+
+    # Print spooler: no remote RPC (local printing, e.g. Print to PDF, still works)
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers'; Name = 'RegisterSpoolerRemoteRpcEndPoint'; Value = 2; Type = 'DWord' }
+
+    # SMB server signing required (for if the Server service is re-enabled)
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'; Name = 'RequireSecuritySignature'; Value = 1; Type = 'DWord' }
+
+    # Windows Script Host off (64-bit and 32-bit wscript/cscript)
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings'; Name = 'Enabled'; Value = 0; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Script Host\Settings'; Name = 'Enabled'; Value = 0; Type = 'DWord' }
 )
 
 # Registry values to delete: @{ Path = '...'; Name = '...' }
@@ -370,6 +461,13 @@ $RemovedRegistryValues = @(
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'NoAutoRebootWithLoggedOnUsers' }
     # Keeps automatic installation (WinUtil sets 3, download and notify).
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'AUOptions' }
+    # Drivers come through Windows Update; feature deferrals are ignored while a version is pinned.
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontPromptForWindowsUpdate' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontSearchWindowsUpdate' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DriverUpdateWizardWuSearchEnabled' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ExcludeWUDriversInQualityUpdate' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferFeatureUpdates' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferFeatureUpdatesPeriodInDays' }
 )
 
 # Service startup types to set: @{ Name = '...'; StartupType = 'Automatic' | 'Manual' | 'Disabled' }
@@ -385,6 +483,51 @@ $ServiceStartupTypes = @(
     @{ Name = 'BITS'; StartupType = 'Manual' }              # Windows Update: Recommended
     @{ Name = 'wuauserv'; StartupType = 'Manual' }          # Windows Update: Recommended
     @{ Name = 'UsoSvc'; StartupType = 'Automatic' }         # Windows Update: Recommended
+    @{ Name = 'sshd'; StartupType = 'Disabled' }            # Hardening: OpenSSH server (the ssh client is unaffected)
+    @{ Name = 'LanmanServer'; StartupType = 'Disabled' }    # Hardening: Server service (no file sharing or admin shares)
+)
+
+# Defender attack surface reduction rules: id = action (1 block, 2 audit).
+$AsrRules = [ordered]@{
+    '56a863a9-875e-4185-98a7-b882c64b5ce5' = 1  # Abuse of exploited vulnerable signed drivers
+    '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' = 1  # Credential stealing from LSASS
+    'e6db77e5-3df2-4cf1-b95a-636979351e5b' = 1  # Persistence through WMI event subscription
+    'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550' = 1  # Executable content from email client and webmail
+    'd4f940ab-401b-4efc-aadc-ad5f3c50688a' = 1  # Office apps creating child processes
+    '3b576869-a4ec-4529-8536-b80a7769e899' = 1  # Office apps creating executable content
+    '75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84' = 1  # Office apps injecting into other processes
+    '92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b' = 1  # Win32 API calls from Office macros
+    '26190899-1602-49e8-8b27-eb1d0a1ce869' = 1  # Office communication app creating child processes
+    'd3e037e1-3eb8-44c8-a917-57927947596d' = 1  # JavaScript/VBScript launching downloaded executable content
+    '5beb7efe-fd9a-4556-801d-275e5ffc04cc' = 1  # Potentially obfuscated scripts
+    'b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4' = 1  # Untrusted and unsigned processes from USB
+    '7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c' = 1  # Adobe Reader creating child processes
+    'c1db55ab-c21a-4637-bb3f-a12568109d35' = 1  # Advanced protection against ransomware
+    '01443614-cd74-433a-b99e-2ecdc07bfc25' = 2  # Executables unless they meet prevalence, age or trusted list
+    'd1e49aac-8f56-4280-b9ba-993a6d77406c' = 2  # Process creations from PSExec and WMI
+    '33ddedf1-c6e0-47cb-833e-de6133960387' = 2  # Rebooting the machine in Safe Mode
+    'c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb' = 2  # Use of copied or impersonated system tools
+}
+
+# Audit policy subcategories to turn on; existing auditing is never reduced.
+$AuditSubcategories = @(
+    @{ Name = 'Process Creation'; Guid = '{0CCE922B-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
+    @{ Name = 'Logon'; Guid = '{0CCE9215-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $true }
+    @{ Name = 'Special Logon'; Guid = '{0CCE921B-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
+    @{ Name = 'Account Lockout'; Guid = '{0CCE9217-69AE-11D9-BED3-505054503030}'; Success = $false; Failure = $true }
+    @{ Name = 'User Account Management'; Guid = '{0CCE9235-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $true }
+    @{ Name = 'Security Group Management'; Guid = '{0CCE9237-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
+    @{ Name = 'Audit Policy Change'; Guid = '{0CCE922F-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
+    @{ Name = 'Authentication Policy Change'; Guid = '{0CCE9230-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
+)
+
+# Network interfaces set to the Private profile (the Hyper-V NAT switch shows up as an unidentified Public network).
+$PrivateNetworkInterfaces = @('vEthernet (NixHomelabDev)')
+
+# DNS over HTTPS servers (also set as the IPv4 DNS servers of every physical adapter).
+$DohServers = @(
+    @{ Address = '1.1.1.1'; Template = 'https://cloudflare-dns.com/dns-query' }
+    @{ Address = '1.0.0.1'; Template = 'https://cloudflare-dns.com/dns-query' }
 )
 
 # App package names (wildcards allowed) to remove for all users.
@@ -936,6 +1079,342 @@ function Disable-FolderTypeDiscovery {
     Write-Output 'Disabled; sign out and back in to apply.'
 }
 
+function Get-AsrRuleAction {
+    # Returns the Defender ASR rule actions as a hashtable keyed by lower-case rule id.
+    $preference = Get-MpPreference
+    $ids = @($preference.AttackSurfaceReductionRules_Ids | Where-Object { $_ })
+    $actions = @($preference.AttackSurfaceReductionRules_Actions)
+    $current = @{}
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        $current[([string]$ids[$i]).ToLowerInvariant()] = [int]$actions[$i]
+    }
+    $current
+}
+
+function Set-AsrRule {
+    # Adds each rule in $AsrRules whose action differs. Add-MpPreference merges into the list
+    # (Set-MpPreference would replace it and drop rules set elsewhere).
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $current = Get-AsrRuleAction
+    $changed = [System.Collections.Generic.List[string]]::new()
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($id in $AsrRules.Keys) {
+        $action = [int]$AsrRules[$id]
+        if ($current[$id.ToLowerInvariant()] -eq $action) {
+            Write-Output "Already set: ASR rule $id = $action"
+            continue
+        }
+        if (-not $PSCmdlet.ShouldProcess($id, "Set ASR rule action to $action")) {
+            continue
+        }
+        try {
+            Add-MpPreference -AttackSurfaceReductionRules_Ids $id -AttackSurfaceReductionRules_Actions $action
+            Write-Output "Set: ASR rule $id = $action"
+            $changed.Add($id)
+        }
+        catch {
+            Write-Warning "ASR rule $id failed: $($_.Exception.Message)"
+            $failed.Add($id)
+        }
+    }
+
+    # Tamper Protection can make the change silently not apply.
+    if ($changed.Count -gt 0) {
+        $current = Get-AsrRuleAction
+        foreach ($id in $changed | Where-Object { $current[$_.ToLowerInvariant()] -ne [int]$AsrRules[$_] }) {
+            Write-Warning "ASR rule $id did not apply (Tamper Protection?)"
+            $failed.Add($id)
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw "failed: $($failed -join ', ')"
+    }
+}
+
+function Set-DefenderNetworkCloudProtection {
+    # Turns on Defender network protection, High cloud block level and a 50 s cloud timeout; stricter existing values are kept.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    # Get-MpPreference reads back 1 for Enabled and 2 for High.
+    $desired = @(
+        @{ Name = 'EnableNetworkProtection'; Value = 'Enabled'; Test = { param($v) $v -eq 1 } }
+        @{ Name = 'CloudBlockLevel'; Value = 'High'; Test = { param($v) $v -ge 2 } }
+        @{ Name = 'CloudExtendedTimeout'; Value = 50; Test = { param($v) $v -ge 50 } }
+    )
+
+    $preference = Get-MpPreference
+    $changes = @{}
+    foreach ($item in $desired) {
+        if (& $item.Test ([int]$preference.($item.Name))) {
+            Write-Output "Already set: $($item.Name) ($($preference.($item.Name)))"
+        }
+        else {
+            $changes[$item.Name] = $item.Value
+        }
+    }
+    if ($changes.Count -eq 0) {
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess('Defender', "Set $($changes.Keys -join ', ')")) {
+        return
+    }
+
+    Set-MpPreference @changes
+    $preference = Get-MpPreference
+    $mismatched = @($desired | Where-Object { $changes.ContainsKey($_.Name) -and -not (& $_.Test ([int]$preference.($_.Name))) })
+    if ($mismatched.Count -gt 0) {
+        throw "did not apply (Tamper Protection?): $(($mismatched | ForEach-Object { $_.Name }) -join ', ')"
+    }
+    foreach ($name in $changes.Keys) {
+        Write-Output "Set: $name = $($changes[$name])"
+    }
+}
+
+function Set-PasswordPolicy {
+    # Sets the local minimum password length (14) and lockout threshold (10) with net accounts; stricter existing values are kept.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $minimumLength = 14
+    $lockoutThreshold = 10
+
+    # A threshold that doesn't parse ("Never") needs setting.
+    $text = (& net.exe accounts) -join "`n"
+    $lengthMatch = [regex]::Match($text, '(?m)^\s*Minimum password length[:\s]+(\d+)\s*$')
+    $thresholdMatch = [regex]::Match($text, '(?m)^\s*Lockout threshold[:\s]+(\d+)\s*$')
+    $netArgs = [System.Collections.Generic.List[string]]::new()
+    if (-not $lengthMatch.Success -or [int]$lengthMatch.Groups[1].Value -lt $minimumLength) {
+        $netArgs.Add("/minpwlen:$minimumLength")
+    }
+    if (-not $thresholdMatch.Success -or [int]$thresholdMatch.Groups[1].Value -lt 1 -or [int]$thresholdMatch.Groups[1].Value -gt $lockoutThreshold) {
+        $netArgs.Add("/lockoutthreshold:$lockoutThreshold")
+    }
+    if ($netArgs.Count -eq 0) {
+        Write-Output "Already set: minimum password length >= $minimumLength, lockout threshold 1-$lockoutThreshold"
+        return
+    }
+
+    if (-not $PSCmdlet.ShouldProcess('local accounts', "net accounts $($netArgs -join ' ')")) {
+        return
+    }
+    & net.exe accounts @netArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "net accounts failed (exit code $LASTEXITCODE)"
+    }
+    Write-Output "Set: net accounts $($netArgs -join ' ')"
+}
+
+function Set-AuditPolicy {
+    # Turns on the success/failure auditing in $AuditSubcategories where it is missing; never turns any off.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($subcategory in $AuditSubcategories) {
+        try {
+            $csv = & auditpol.exe /get "/subcategory:$($subcategory.Guid)" /r
+            if ($LASTEXITCODE -ne 0) {
+                throw "auditpol /get failed (exit code $LASTEXITCODE)"
+            }
+            $setting = [string](($csv | Where-Object { $_ } | ConvertFrom-Csv).'Inclusion Setting')
+
+            $enable = [System.Collections.Generic.List[string]]::new()
+            if ($subcategory.Success -and $setting -notmatch 'Success') {
+                $enable.Add('success')
+            }
+            if ($subcategory.Failure -and $setting -notmatch 'Failure') {
+                $enable.Add('failure')
+            }
+            if ($enable.Count -eq 0) {
+                Write-Output "Already set: audit $($subcategory.Name) ($setting)"
+                continue
+            }
+            if (-not $PSCmdlet.ShouldProcess($subcategory.Name, "Enable $($enable -join ' and ') auditing")) {
+                continue
+            }
+
+            $auditArgs = @("/subcategory:$($subcategory.Guid)") + @($enable | ForEach-Object { "/${_}:enable" })
+            & auditpol.exe /set @auditArgs | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "auditpol /set failed (exit code $LASTEXITCODE)"
+            }
+            Write-Output "Set: audit $($subcategory.Name) += $($enable -join ', ')"
+        }
+        catch {
+            Write-Warning "Audit $($subcategory.Name) failed: $($_.Exception.Message)"
+            $failed.Add($subcategory.Name)
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw "failed: $($failed -join ', ')"
+    }
+}
+
+function Set-SmbClientHardening {
+    # Requires SMB signing and encryption on the client and blocks outbound NTLM over SMB.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $configuration = Get-SmbClientConfiguration
+    $changes = @{}
+    foreach ($name in 'RequireSecuritySignature', 'BlockNTLM', 'RequireEncryption') {
+        if ($configuration.PSObject.Properties.Name -notcontains $name) {
+            Write-Output "Not supported on this build: SMB client $name"
+        }
+        elseif ($configuration.$name -eq $true) {
+            Write-Output "Already set: SMB client $name"
+        }
+        else {
+            $changes[$name] = $true
+        }
+    }
+    if ($changes.Count -eq 0) {
+        return
+    }
+    if ($PSCmdlet.ShouldProcess('SMB client', "Set $($changes.Keys -join ', ')")) {
+        Set-SmbClientConfiguration @changes -Force
+        Write-Output "Set: SMB client $($changes.Keys -join ', ')"
+    }
+}
+
+function Set-FirewallHardening {
+    # Logs blocked traffic on every profile, blocks all inbound on Public, and marks listed interfaces Private.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($profileName in 'Domain', 'Private', 'Public') {
+        try {
+            $firewallProfile = Get-NetFirewallProfile -Name $profileName
+            $changes = @{}
+            if ([string]$firewallProfile.LogBlocked -ne 'True') {
+                $changes['LogBlocked'] = 'True'
+            }
+            if ($firewallProfile.LogMaxSizeKilobytes -ne 16384) {
+                $changes['LogMaxSizeKilobytes'] = 16384
+            }
+            if ($profileName -eq 'Public' -and [string]$firewallProfile.AllowInboundRules -ne 'False') {
+                $changes['AllowInboundRules'] = 'False'
+            }
+            if ($changes.Count -eq 0) {
+                Write-Output "Already set: firewall $profileName"
+                continue
+            }
+            if ($PSCmdlet.ShouldProcess("$profileName firewall profile", "Set $($changes.Keys -join ', ')")) {
+                Set-NetFirewallProfile -Name $profileName @changes
+                Write-Output "Set: firewall $profileName ($($changes.Keys -join ', '))"
+            }
+        }
+        catch {
+            Write-Warning "Firewall profile $profileName failed: $($_.Exception.Message)"
+            $failed.Add($profileName)
+        }
+    }
+
+    # An unidentified network may revert to Public after a reboot; re-running puts it back.
+    foreach ($alias in $PrivateNetworkInterfaces) {
+        try {
+            $connection = Get-NetConnectionProfile -InterfaceAlias $alias -ErrorAction SilentlyContinue
+            if ($null -eq $connection) {
+                Write-Output "Not present: $alias"
+                continue
+            }
+            if ([string]$connection.NetworkCategory -eq 'Private') {
+                Write-Output "Already set: $alias is Private"
+                continue
+            }
+            if ($PSCmdlet.ShouldProcess($alias, 'Set network category to Private')) {
+                Set-NetConnectionProfile -InterfaceAlias $alias -NetworkCategory Private
+                Write-Output "Set: $alias is Private"
+            }
+        }
+        catch {
+            Write-Warning "Network category of $alias failed: $($_.Exception.Message)"
+            $failed.Add($alias)
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw "failed: $($failed -join ', ')"
+    }
+}
+
+function Set-DohSetting {
+    # Registers the $DohServers, points every physical adapter's IPv4 DNS at them, and turns DoH on per adapter.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($server in $DohServers) {
+        try {
+            $existing = Get-DnsClientDohServerAddress -ServerAddress $server.Address -ErrorAction SilentlyContinue
+            if ($null -ne $existing -and
+                $existing.DohTemplate -eq $server.Template -and
+                $existing.AutoUpgrade -eq $true -and
+                $existing.AllowFallbackToUdp -eq $false) {
+                Write-Output "Already set: DoH server $($server.Address)"
+                continue
+            }
+            if (-not $PSCmdlet.ShouldProcess($server.Address, "Register DoH template $($server.Template)")) {
+                continue
+            }
+            $dohArgs = @{
+                ServerAddress      = $server.Address
+                DohTemplate        = $server.Template
+                AutoUpgrade        = $true
+                AllowFallbackToUdp = $false
+            }
+            if ($null -eq $existing) {
+                Add-DnsClientDohServerAddress @dohArgs | Out-Null
+            }
+            else {
+                Set-DnsClientDohServerAddress @dohArgs | Out-Null
+            }
+            Write-Output "Set: DoH server $($server.Address)"
+        }
+        catch {
+            Write-Warning "DoH server $($server.Address) failed: $($_.Exception.Message)"
+            $failed.Add($server.Address)
+        }
+    }
+
+    # Without every server registered, plaintext DNS to Cloudflare would be the result.
+    if ($failed.Count -gt 0) {
+        Write-Warning 'Skipping the adapters: DNS servers and DoH are left as they are.'
+        throw "failed: $($failed -join ', ')"
+    }
+
+    $addresses = @($DohServers | ForEach-Object { $_.Address })
+    $adapters = @(Get-NetAdapter -Physical | Where-Object -Property Status -NE -Value 'Not Present')
+    foreach ($adapter in $adapters) {
+        try {
+            # Per-adapter DoH registry layout is community-documented, not an official API.
+            # Written before the DNS servers, so a failure leaves the servers unchanged.
+            foreach ($address in $addresses) {
+                Set-RegistrySetting -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\$($adapter.InterfaceGuid)\DohInterfaceSettings\Doh\$address" -Name 'DohFlags' -Value 1 -Type QWord
+            }
+
+            $currentDns = @((Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4).ServerAddresses)
+            if (($currentDns -join ',') -eq ($addresses -join ',')) {
+                Write-Output "Already set: DNS servers on $($adapter.Name)"
+            }
+            elseif ($PSCmdlet.ShouldProcess($adapter.Name, "Set IPv4 DNS servers to $($addresses -join ', ')")) {
+                Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $addresses
+                Write-Output "Set: DNS servers on $($adapter.Name)"
+            }
+        }
+        catch {
+            Write-Warning "DNS on $($adapter.Name) failed: $($_.Exception.Message)"
+            $failed.Add($adapter.Name)
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw "failed: $($failed -join ', ')"
+    }
+}
+
 function Import-ShutUp10Config {
     # Downloads O&O ShutUp10++, checks its signature, and imports $ShutUp10ConfigPath with it.
     [CmdletBinding(SupportsShouldProcess)]
@@ -1178,6 +1657,13 @@ Invoke-SetupStep -Name 'Right-click menu previous layout - Enable' -Action { Ena
 Invoke-SetupStep -Name 'Hibernation - Disable' -Action { Disable-Hibernation }
 Invoke-SetupStep -Name 'Store recommended search results - Disable' -Action { Deny-StoreSearchDatabase }
 Invoke-SetupStep -Name 'Explorer folder type discovery - Disable' -Action { Disable-FolderTypeDiscovery }
+Invoke-SetupStep -Name 'Defender attack surface reduction rules - Set' -Action { Set-AsrRule }
+Invoke-SetupStep -Name 'Defender network and cloud protection - Set' -Action { Set-DefenderNetworkCloudProtection }
+Invoke-SetupStep -Name 'Password policy - Set' -Action { Set-PasswordPolicy }
+Invoke-SetupStep -Name 'Audit policy - Set' -Action { Set-AuditPolicy }
+Invoke-SetupStep -Name 'SMB client hardening - Set' -Action { Set-SmbClientHardening }
+Invoke-SetupStep -Name 'Firewall hardening - Set' -Action { Set-FirewallHardening }
+Invoke-SetupStep -Name 'DNS over HTTPS (Cloudflare) - Set' -Action { Set-DohSetting }
 Invoke-SetupStep -Name 'O&O ShutUp10++ settings - Import' -Action { Import-ShutUp10Config }
 Invoke-SetupStep -Name 'Temporary files - Remove' -Action { Clear-TempFolder }
 
