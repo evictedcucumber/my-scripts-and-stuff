@@ -717,6 +717,11 @@ autodetection (not needed when `--dest` / `WIN_DOWNLOADS_DIR` is given).
 
 ## scripts/wsl/attach_yubikey.ps1
 
+> **Superseded** by the `yubikey` fish function in nixos-config for manual
+> toggling. The auto-attach task causes a freeze on insert and keeps the key
+> from Windows whenever WSL is running. Remove it with
+> `register_yubikey_attach_task.ps1 -Remove` (elevated).
+
 Windows-side helper (not run from WSL/bash) that finds a connected YubiKey via
 `usbipd list` (matched on VID:PID `1050:0407`) and attaches it to WSL with
 `usbipd attach --wsl --busid <id>`. Skips the attach if the device is already
@@ -735,6 +740,11 @@ replug or reboot — not scheduled or hooked into anything automatically. To
 automate this, see `register_yubikey_attach_task.ps1` below.
 
 ## scripts/wsl/register_yubikey_attach_task.ps1
+
+> **Superseded** by the `yubikey` fish function in nixos-config for manual
+> toggling. The auto-attach task causes a freeze on insert and keeps the key
+> from Windows whenever WSL is running. Remove it with
+> `register_yubikey_attach_task.ps1 -Remove` (elevated).
 
 Windows-side, run once (and re-run any time to update): idempotently registers a
 Scheduled Task (`AttachYubiKeyToWSL`) that runs `attach_yubikey.ps1` whenever any
