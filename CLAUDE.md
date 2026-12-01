@@ -19,9 +19,6 @@ scripts/
   git/
     github_backup.sh     # backs up all repos for a GitHub owner into a 7z archive
     prune_merged.sh      # removes clean worktrees and deletes local branches already merged into main (ff/rebase/squash); confirms first
-    sync_craft_forks/
-      flake.nix               # the script's own runtime env; the script re-execs itself in its devShell
-      sync_craft_forks.sh   # clones/syncs every repo in the apps and libs GitHub star lists (forks synced to upstream on GitHub + locally), then cross-builds each app's main binary and each library repo for Linux/Windows (cargo git deps served from the local clones/forks, Cargo.lock untouched) and releases the apps on the Zezura-Archive org forks
   maintenance/
     windows_maintenance.ps1   # Windows Update + winget + DISM/SFC + Disk Cleanup + WSL disk compaction + health check + defrag + Defender + driver updates; no options - confirms once up front then runs unattended, each step in its own window, self-elevates via UAC
   nix/
@@ -57,11 +54,6 @@ scripts depend on (`gh`, `git`, `jq`, `lefthook`, `p7zip`, `powershell`, `shellc
 
 - Add a script's runtime dependencies to `devShells.default.packages` in
   [flake.nix](flake.nix) when introducing a new tool.
-- Exception: a script with a heavy or self-contained toolchain lives in its own
-  `scripts/<category>/<name>/` directory with a `flake.nix` + `flake.lock`
-  beside it, and re-execs itself inside that flake's devShell (guarded by an
-  env var) so it runs from anywhere without direnv — see
-  `sync_craft_forks.sh`. Its deps go in that flake, not the root one.
 - The devShell's `shellHook` runs `lefthook install`, wiring up the git hooks
   defined in [lefthook.yml](lefthook.yml) automatically on `cd` (via direnv).
   Those hooks run `shellcheck -x` on staged `*.sh` files and
