@@ -1,10 +1,12 @@
 {
   description = "DevShell for My Scripts";
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    my-nixpkgs.url = "github:evictedcucumber/nixpkgs";
+    nixpkgs.follows = "my-nixpkgs/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
   };
   outputs = {
+    my-nixpkgs,
     nixpkgs,
     flake-utils,
     ...
@@ -12,12 +14,11 @@
     flake-utils.lib.eachSystem flake-utils.lib.allSystems (system: let
       pkgs = import nixpkgs {
         inherit system;
+        overlays = [my-nixpkgs.overlays.default];
 
         config.allowUnfree = true;
       };
     in {
-      # sync_craft_forks.sh has its own flake next to it; its build
-      # toolchain isn't needed here.
       devShells.default = pkgs.mkShell {
         name = "scripts";
         packages = with pkgs; [
