@@ -158,7 +158,8 @@ Requires: `git` 2.36+.
 Windows-side helper (not run from WSL/bash) that runs a batch of maintenance
 and health tasks in one pass — Windows Update, winget, DISM/SFC repair, Disk
 Cleanup, WSL disk compaction, a disk / event-log health check, drive
-optimization, driver updates and a Defender update + full scan — and prints an `OK` / `WARN` / `FAIL` / `SKIP` summary, with each step's duration, at the
+optimization, driver updates and a Defender update + quick and full scans — and
+prints an `OK` / `WARN` / `FAIL` / `SKIP` summary, with each step's duration, at the
 end. Steps are independent — one failing does not abort the rest — and the
 script exits non-zero if any step failed. `WARN` means a step finished but found
 something worth a look (a health finding, a guard that held work back); it does
@@ -322,12 +323,14 @@ each starting when the previous one has fully finished:
    hard disk volumes run in stage b; everything else, including a volume whose
    media type can't be determined, runs in stage c. A volume whose
    disk reports anything but `Healthy` is skipped (`WARN`) — back it up first.
-9. **Microsoft Defender** — `Update-MpSignature`, then a full scan (can
-   take hours), then reports signature age, real-time
-   protection and threats. An active threat is a `FAIL`; a detection Defender
-   already handled during the scan, stale signatures (> 3 days) or real-time
-   protection being off are `WARN`s. `SKIP`ped when Defender isn't the active
-   antivirus (a third-party product has put it in passive mode).
+9. **Microsoft Defender** — `Update-MpSignature`, then a quick scan and a full
+   scan (can take hours), each with a progress bar estimated from how long the
+   last scan of that type took (Defender reports no live progress). The full
+   scan runs even if the quick scan fails. Then reports signature age, real-time
+   protection and threats. An active threat or failed scan is a `FAIL`; a
+   detection Defender already handled during the scans, stale signatures
+   (> 3 days) or real-time protection being off are `WARN`s. `SKIP`ped when
+   Defender isn't the active antivirus (a third-party product has put it in passive mode).
 
 - `-Relaunched`, `-RunStep`, `-RunDir` — internal, set by the script when it
   relaunches itself (for elevation) or launches a step's window; don't pass

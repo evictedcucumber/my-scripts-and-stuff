@@ -3,9 +3,10 @@
     Runs a batch of Windows maintenance and health tasks in one pass: Windows
     Update, winget upgrades (user + system passes), DISM/SFC system file repair,
     Disk Cleanup, WSL disk compaction, a disk / event-log health check, per-volume
-    optimization (defrag / retrim), a Microsoft Defender full scan and Windows
-    Update driver updates. Takes no options: it asks for confirmation once, up
-    front (some of it is destructive or disruptive), then runs unattended.
+    optimization (defrag / retrim), Microsoft Defender quick + full scans and
+    Windows Update driver updates. Takes no options: it asks for confirmation
+    once, up front (some of it is destructive or disruptive), then runs
+    unattended.
 
 .DESCRIPTION
     Runs the steps below in stages (see "Run order" below). Each step is
@@ -187,10 +188,12 @@
          reports anything but Healthy is skipped (WARN).
 
       9. Microsoft Defender update + scan
-         Update-MpSignature, then a full scan (can take hours),
-         then reports signature age, real-time protection
-         and any threats found (an active threat fails the step; a detection
-         Defender already handled is a WARN). Skipped when Defender is not the
+         Update-MpSignature, then a quick scan and a full scan (can take hours),
+         each with a progress bar estimated from the last scan of its type
+         (Defender reports no live progress). The full scan runs even if the
+         quick scan fails. Then reports signature age, real-time protection
+         and any threats found (an active threat or failed scan fails the
+         step; a handled threat is a WARN). Skipped when Defender is not the
          active antivirus (a third-party product has put it in passive mode).
 
 .PARAMETER Relaunched
@@ -958,7 +961,7 @@ function Get-MaintenancePlan {
     $other.Add('System file repair: DISM RestoreHealth and sfc /scannow replace damaged Windows files with good copies (RestoreHealth may download them from Windows Update).')
     $other.Add('Health check: read-only disk / filesystem / event-log report (nothing is repaired).')
     $other.Add('Optimize volumes: defrag on HDDs, retrim on SSDs.')
-    $other.Add('Microsoft Defender: signature update and a full scan (can take hours).')
+    $other.Add('Microsoft Defender: signature update, a quick scan, then a full scan (can take hours).')
     $other.Add('A System Restore point is created first (skipped by Windows if System Protection is off or one was made in the last 24 hours).')
     $other.Add('Expect heavy CPU and disk use for a long while (DISM, Disk Cleanup, optimize, Defender). Each step runs in its own console window, some of them at the same time, and after this question the run needs no further input.')
 
@@ -2203,13 +2206,21 @@ function Invoke-DefenderMaintenance {
         $warnings.Add('real-time protection is OFF')
     }
 
-    $scanType = 'FullScan'
+    # A quick scan first surfaces common threats within minutes; the full scan
+    # (can take hours) follows.
     $scanStart = Get-Date
-    Write-Output "Start-MpScan -ScanType $scanType (this can take a while) ..."
-    Start-MpScan -ScanType $scanType -ErrorAction Stop
+    try {
+        Invoke-DefenderScan -ScanType QuickScan -Status $status
+    }
+    catch {
+        Write-Warning "Quick scan failed: $($_.Exception.Message)"
+        $problems.Add("quick scan failed: $($_.Exception.Message)")
+    }
 
-    # Threats still active after the scan are a FAIL; ones Defender already
-    # quarantined / removed during it are worth a WARN.
+    Invoke-DefenderScan -ScanType FullScan -Status $status
+
+    # Threats still active after the scans are a FAIL; ones Defender already
+    # quarantined / removed during them are worth a WARN.
     $active = @(
         Get-MpThreat -ErrorAction SilentlyContinue |
             Where-Object { Get-PropertyValue -InputObject $_ -Name 'IsActive' }
@@ -2224,7 +2235,7 @@ function Invoke-DefenderMaintenance {
         $problems.Add("$($active.Count) active threat(s): $names")
     }
     elseif ($detected.Count -gt 0) {
-        $warnings.Add("$($detected.Count) threat detection(s) during the scan, handled by Defender")
+        $warnings.Add("$($detected.Count) threat detection(s) during the scans, handled by Defender")
     }
 
     if ($problems.Count -gt 0) {
@@ -2235,7 +2246,63 @@ function Invoke-DefenderMaintenance {
         $script:StepDetail = $warnings -join '; '
         return
     }
-    $script:StepDetail = "$($scanType -replace 'Scan', ' scan') clean; signatures $signatureAge day(s) old"
+    $script:StepDetail = "Quick + full scan clean; signatures $signatureAge day(s) old"
+}
+
+function Invoke-DefenderScan {
+    # Runs one Defender scan as a job and shows a progress bar meanwhile.
+    # Defender reports no live progress, so the bar is estimated from how long
+    # the last scan of the same type took ($Status: Get-MpComputerStatus).
+    param(
+        [Parameter(Mandatory)] [ValidateSet('QuickScan', 'FullScan')] [string] $ScanType,
+        [Parameter(Mandatory)] $Status
+    )
+
+    $kind = $ScanType -replace 'Scan$'
+    $activity = "Microsoft Defender $($kind.ToLower()) scan"
+    $lastStart = Get-PropertyValue -InputObject $Status -Name "${kind}ScanStartTime"
+    $lastEnd = Get-PropertyValue -InputObject $Status -Name "${kind}ScanEndTime"
+    $estimate = $null
+    if ($null -ne $lastStart -and $null -ne $lastEnd -and $lastEnd -gt $lastStart) {
+        $estimate = $lastEnd - $lastStart
+        Write-Output ('Start-MpScan -ScanType {0} (last one took {1:hh\:mm\:ss}) ...' -f $ScanType, $estimate)
+    }
+    else {
+        Write-Output "Start-MpScan -ScanType $ScanType (no previous scan to estimate from) ..."
+    }
+
+    $started = Get-Date
+    $job = Start-MpScan -ScanType $ScanType -AsJob -ErrorAction Stop
+    try {
+        while ($job.State -in 'NotStarted', 'Running') {
+            $elapsed = (Get-Date) - $started
+            $progress = @{
+                Activity = $activity
+                Status   = '{0:hh\:mm\:ss} elapsed' -f $elapsed
+            }
+            if ($null -ne $estimate) {
+                $remaining = ($estimate - $elapsed).TotalSeconds
+                $progress.PercentComplete = [math]::Min(99, [int](100 * $elapsed.TotalSeconds / $estimate.TotalSeconds))
+                if ($remaining -gt 0) {
+                    $progress.SecondsRemaining = [int]$remaining
+                }
+                else {
+                    $progress.Status += ', taking longer than the last scan'
+                }
+            }
+            Write-Progress @progress
+            Wait-Job -Job $job -Timeout 2 | Out-Null
+        }
+        Write-Progress -Activity $activity -Completed
+        Receive-Job -Job $job -ErrorAction Stop | Out-Null
+        if ($job.State -ne 'Completed') {
+            throw "$ScanType ended in state $($job.State)"
+        }
+    }
+    finally {
+        Remove-Job -Job $job -Force
+    }
+    Write-Output ('{0} finished in {1:hh\:mm\:ss}' -f $ScanType, ((Get-Date) - $started))
 }
 
 # ---------------------------------------------------------------------------
