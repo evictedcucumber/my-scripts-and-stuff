@@ -31,8 +31,8 @@
 
     Before anything runs the script prints what it is about to do - calling out
     the destructive actions (Disk Cleanup empties the Recycle Bin and deletes
-    temp files; component store cleanup drops superseded component versions)
-    and the disruptive ones
+    temp files; component store cleanup drops superseded component versions;
+    Defender quarantines or removes active threats) and the disruptive ones
     (wsl --shutdown ends every running WSL session and anything that depends on
     it; winget may close running apps) - and asks for confirmation. Declining
     (or running without an interactive console) exits with code 1 without
@@ -190,8 +190,11 @@
       9. Microsoft Defender update + scan
          Update-MpSignature, then a quick scan and a full scan (can take hours),
          each with a progress bar estimated from the last scan of its type
-         (Defender reports no live progress). The full scan runs even if the
-         quick scan fails. Then reports signature age, real-time protection
+         (Defender reports no live progress). Threats still active after the
+         quick scan are reported, and Remove-MpThreat has Defender act on all
+         of them (quarantine or removal; it does not let the caller choose)
+         before the full scan. The full scan runs even if the quick scan or
+         that cleanup fails. Then reports signature age, real-time protection
          and any threats found (an active threat or failed scan fails the
          step; a handled threat is a WARN). Skipped when Defender is not the
          active antivirus (a third-party product has put it in passive mode).
@@ -956,6 +959,7 @@ function Get-MaintenancePlan {
     }
     $destructive.Add('Disk Cleanup on every fixed drive: empties the Recycle Bin and deletes temp files, error reports, thumbnails, Delivery Optimization and Windows Update leftovers. Not touched: the Downloads folder, previous Windows installation(s), device driver packages and Windows ESD files.')
     $destructive.Add('DISM component store cleanup: removes superseded Windows component versions to free WinSxS space; they cannot be restored afterwards. Skipped if the system file repair step fails.')
+    $destructive.Add('Microsoft Defender: threats still active after the quick scan are quarantined or removed (Remove-MpThreat; Defender picks the action), which can delete the affected files.')
     $disruptive.Add('Driver updates: may replace graphics / network / storage drivers - the screen or network can drop briefly and a faulty driver can misbehave (a restore point is created first).')
     $other.Add('Windows Update: installs OS updates plus Office and other Microsoft product updates (registers the Microsoft Update service if it is not already - the "Receive updates for other Microsoft products" setting). A reboot may be needed afterwards; this script never reboots.')
     $other.Add('System file repair: DISM RestoreHealth and sfc /scannow replace damaged Windows files with good copies (RestoreHealth may download them from Windows Update).')
@@ -2217,20 +2221,32 @@ function Invoke-DefenderMaintenance {
         $problems.Add("quick scan failed: $($_.Exception.Message)")
     }
 
+    # Remove-MpThreat cannot be told which action to apply.
+    $active = @(Get-ActiveThreatName)
+    if ($active.Count -gt 0) {
+        $names = $active -join ', '
+        Write-Warning "$($active.Count) active threat(s) after the quick scan: $names. Having Defender quarantine or remove them, then running the full scan."
+        try {
+            Remove-MpThreat -ErrorAction Stop
+            $warnings.Add("Defender told to quarantine or remove: $names")
+        }
+        catch {
+            Write-Warning "Remove-MpThreat failed: $($_.Exception.Message)"
+            $warnings.Add("Remove-MpThreat failed for: $names")
+        }
+    }
+
     Invoke-DefenderScan -ScanType FullScan -Status $status
 
     # Threats still active after the scans are a FAIL; ones Defender already
     # quarantined / removed during them are worth a WARN.
-    $active = @(
-        Get-MpThreat -ErrorAction SilentlyContinue |
-            Where-Object { Get-PropertyValue -InputObject $_ -Name 'IsActive' }
-    )
+    $active = @(Get-ActiveThreatName)
     $detected = @(
         Get-MpThreatDetection -ErrorAction SilentlyContinue |
             Where-Object { (Get-PropertyValue -InputObject $_ -Name 'InitialDetectionTime') -ge $scanStart }
     )
     if ($active.Count -gt 0) {
-        $names = ($active | ForEach-Object { Get-PropertyValue -InputObject $_ -Name 'ThreatName' }) -join ', '
+        $names = $active -join ', '
         Write-Warning "Active threat(s): $names"
         $problems.Add("$($active.Count) active threat(s): $names")
     }
@@ -2247,6 +2263,13 @@ function Invoke-DefenderMaintenance {
         return
     }
     $script:StepDetail = "Quick + full scan clean; signatures $signatureAge day(s) old"
+}
+
+function Get-ActiveThreatName {
+    # Names of the threats Defender still lists as active (not yet remediated).
+    Get-MpThreat -ErrorAction SilentlyContinue |
+        Where-Object { Get-PropertyValue -InputObject $_ -Name 'IsActive' } |
+        ForEach-Object { Get-PropertyValue -InputObject $_ -Name 'ThreatName' }
 }
 
 function Invoke-DefenderScan {

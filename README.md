@@ -168,7 +168,8 @@ it's unattended after one up-front question.
 
 **It asks before doing anything.** The script first prints what it is about to
 do, with the destructive parts (Disk Cleanup empties the Recycle Bin; component
-store cleanup drops superseded component versions) and the disruptive parts
+store cleanup drops superseded component versions; Defender quarantines or
+removes active threats) and the disruptive parts
 (`wsl --shutdown` ends every running WSL session and anything that depends on it,
 including a WSL shell you may have started the script from; winget may close
 running apps) called out, and asks `Proceed? [y/N]` — the only prompt in the run.
@@ -325,10 +326,14 @@ each starting when the previous one has fully finished:
    disk reports anything but `Healthy` is skipped (`WARN`) — back it up first.
 9. **Microsoft Defender** — `Update-MpSignature`, then a quick scan and a full
    scan (can take hours), each with a progress bar estimated from how long the
-   last scan of that type took (Defender reports no live progress). The full
-   scan runs even if the quick scan fails. Then reports signature age, real-time
-   protection and threats. An active threat or failed scan is a `FAIL`; a
-   detection Defender already handled during the scans, stale signatures
+   last scan of that type took (Defender reports no live progress). Threats
+   still active after the quick scan are reported, and `Remove-MpThreat` has
+   Defender act on all of them (**quarantine or removal, which can delete the
+   files**; it doesn't let the caller choose) before the full scan. The full
+   scan runs even if the quick scan or that cleanup fails. Then reports
+   signature age, real-time protection and threats. An active threat or failed
+   scan is a `FAIL`; a threat acted on after the quick scan (or a failure to),
+   a detection Defender already handled during the scans, stale signatures
    (> 3 days) or real-time protection being off are `WARN`s. `SKIP`ped when
    Defender isn't the active antivirus (a third-party product has put it in passive mode).
 
