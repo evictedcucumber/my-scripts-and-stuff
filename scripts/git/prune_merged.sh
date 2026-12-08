@@ -1,29 +1,8 @@
 #!/usr/bin/env bash
 #
-# prune_merged.sh
-#
-# Removes every linked worktree and deletes every local branch in the current
-# git repo whose work is fully committed and already merged into a base branch
-# (default: main). A tip counts as merged when it is an ancestor of the base
-# (regular/fast-forward merge), when every one of its commits' patches is
-# already in the base (rebase merge; not used if the branch has merge commits),
-# or when its combined, non-empty diff matches a single base commit (squash
-# merge).
-#
-# A worktree is removed only if it is clean (no staged, unstaged or untracked
-# changes, whatever status.showUntrackedFiles says; gitignored files go with it
-# and are counted in the plan), unlocked, merged, has no rebase/merge/
-# cherry-pick/bisect in progress, holds no other worktree inside it, is not on
-# the base branch, and is neither the main worktree nor the one the script runs
-# from. Stale entries whose directory is gone are pruned, unless one of them
-# is a detached HEAD that isn't merged. A branch is deleted only if merged and
-# not checked out in a worktree that is kept. Every tip is re-checked just
-# before it is removed. The base branch and remote branches are never touched.
-#
-# Prints the plan and asks before changing anything (skip with -y).
-#
-# Usage:
-#   prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help]
+# Removes clean, merged linked worktrees and deletes merged local branches in
+# the current git repo. Merged means an ancestor of the base branch, or fully
+# rebased or squash-merged into it. Remote branches are never touched.
 #
 # Requirements: git 2.36+ (for `git worktree list -z`)
 #
@@ -34,12 +13,31 @@ usage() {
 Usage: prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help]
 
 Remove clean, merged worktrees and delete merged local branches in the current
-git repo. Run from anywhere inside the repo.
+git repo. Run from anywhere inside the repo. Prints the plan and asks before
+changing anything.
+
+A branch counts as merged when it is an ancestor of the base (regular or
+fast-forward merge), when all its commits' patches are already in the base
+(rebase merge), or when its combined diff matches one base commit (squash
+merge). A worktree is removed only if it is merged, clean (no staged, unstaged
+or untracked changes; gitignored files go with it), unlocked, has no operation
+in progress, holds no other worktree, is not on the base branch, and is neither
+the main worktree nor the current one. A branch is deleted only if merged and
+not checked out in a kept worktree. Stale worktree entries (directory gone) are
+pruned. The base branch is never touched.
+
+Everything is re-checked after confirmation; anything that changed since the
+plan is not touched and counts as a failure. Deleted branches are reported with their old SHA.
+Exits 1 on any failure, on "no" at the prompt, or if stdin is not a terminal and -y is
+not given.
+
+Requirements: git 2.36+.
 
 Options:
   -b, --base BRANCH  Local branch to check merges against (default: main).
   -n, --dry-run      Print the plan and exit without changing anything.
-  -y, --yes          Don't ask for confirmation.
+  -y, --yes          Don't ask for confirmation (required when stdin is not a
+                     terminal).
   -h, --help         Show this help.
 EOF
 }
@@ -112,8 +110,11 @@ is_merged() {
     fi
   fi
 
+  # Squash check: build a throwaway commit of the branch's tree on the merge
+  # base; git cherry then reports "-" if BASE has an equivalent patch.
   tree=$(git rev-parse "$ref^{tree}") || return 1
   [[ "$tree" == "$(git rev-parse "$mb^{tree}")" ]] && return 1
+  # Throwaway identity, so commit-tree works without user.name/email.
   squash=$(GIT_AUTHOR_NAME=prune GIT_AUTHOR_EMAIL=prune@localhost \
     GIT_COMMITTER_NAME=prune GIT_COMMITTER_EMAIL=prune@localhost \
     git commit-tree "$tree" -p "$mb" -m squash) || return 1
@@ -135,6 +136,7 @@ operation_in_progress() {
 }
 
 # A worktree mid-rebase has a detached HEAD; its branch is in head-name.
+# Sets the wt_branch global of the worktree being considered.
 rebasing_branch() {
   local dir name file
   [[ -n "$wt_branch" ]] && return 0
@@ -157,8 +159,12 @@ BR_DELETE=()
 SKIPPED=()
 declare -A KEEP_BRANCH=() WT_HEAD=() WT_BRANCH=() WT_NOTE=() BR_SHA=()
 
+# Globals describing the worktree being parsed (reset per entry); consider_worktree
+# and rebasing_branch read and set them.
 wt_path="" wt_head="" wt_branch="" wt_locked=0 wt_prunable=0 wt_bare=0 wt_index=0
 
+# keep_worktree REASON BRANCH_NOTE: REASON (if non-empty) goes in the Kept list;
+# BRANCH_NOTE is why the worktree's branch must not be deleted.
 keep_worktree() {
   [[ -n "$wt_branch" ]] && KEEP_BRANCH["$wt_branch"]="$2"
   [[ -n "$1" ]] && SKIPPED+=("$1")

@@ -1,34 +1,11 @@
 #!/usr/bin/env bash
 #
-# github_backup.sh
+# Backs up all GitHub repos (public and private) of one or more users/orgs into
+# a single password-encrypted 7z archive, one top-level <owner>/ folder each.
+# Repos are normal clones with full history and a local branch per remote branch.
 #
-# Backs up all GitHub repos owned by one or more users/orgs (public and
-# private, see OWNERS below) into a single password-encrypted 7z archive
-# (prompted for at the start), with each owner's repos
-# in their own top-level <owner>/ folder. Creates normal, browsable
-# repositories with working trees and full .git history. All branches are
-# fetched and local branches are created for every remote branch so the backup
-# is self-contained.
-#
-# Before cloning, validates that gh can see everything it should (token scopes,
-# org membership/OAuth/SSO access, listed vs reported repo counts) and aborts
-# with every problem listed if not.
-#
-# Exits 1 if any repo failed to clone or prepare. The archive is still created
-# from the repos that succeeded, so a partial backup is kept but flagged.
-#
-# Usage:
-#   github_backup.sh [-h|--help]
-#
-# Environment:
-#   OWNERS              GitHub users/orgs to back up, space- or newline-
-#                       separated (default: evictedcucumber Zezura-Archive).
-#   OWNER               Single owner; used only when OWNERS is unset, for
-#                       backwards compatibility.
-#   OUTPUT_DIR          Where the archive is written (default: current
-#                       directory). Created if missing.
-#   GH_BACKUP_IGNORE    Extra "owner/name" repos to skip, space- or
-#                       newline-separated, appended to IGNORE_LIST below.
+# Validates gh access and the repo counts before cloning, and aborts with every
+# problem listed if anything is missing.
 #
 # All git traffic goes over HTTPS using gh's credentials (never SSH), whatever
 # gh's git_protocol setting is.
@@ -54,10 +31,21 @@ Environment:
   OWNERS              GitHub users/orgs to back up, space/newline separated
                       (default: evictedcucumber Zezura-Archive).
   OWNER               Single owner; used only when OWNERS is unset.
-  OUTPUT_DIR          Where the archive is written (default: current directory).
+  OUTPUT_DIR          Where the archive is written (default: current directory);
+                      created if missing.
   GH_BACKUP_IGNORE    Extra "owner/name" repos to skip (space/newline separated).
+                      The permanent skip list is IGNORE_LIST in the script.
 
+Before cloning it checks that gh can see everything: token scopes, org
+membership/SSO, and listed vs reported repo counts. Every problem is listed and
+the run aborts; for org access try `gh auth refresh -s read:org`. It also aborts
+if the archive (github-backup-<UTC timestamp>.7z) already exists. At most 1000
+repos per owner are listed (a warning is printed if the limit is hit).
+
+The finished archive is verified with `7z t` and made chmod 600.
 Exits 1 if any repo failed; the archive is still created from the rest.
+
+Requirements: gh (authenticated), git, 7z, jq, setsid (util-linux).
 
 Options:
   -h, --help          Show this help.
@@ -95,12 +83,11 @@ fi
 # Config
 # ---------------------------------------------------------------------------
 
-# GitHub users/orgs whose repos to back up. Override with OWNERS="a b" in the
-# env; a lone OWNER=... is still honoured when OWNERS is unset.
+# A lone OWNER is honoured when OWNERS is unset (backwards compatibility).
 DEFAULT_OWNERS=(evictedcucumber Zezura-Archive)
 
 if [[ -n "${OWNERS:-}" ]]; then
-  # -d '' so the read spans newlines too; it returns non-zero at EOF (no NUL).
+  # -d '' makes read span newlines; it returns non-zero at EOF (no NUL).
   read -r -d '' -a OWNER_LIST <<< "$OWNERS" || true
 elif [[ -n "${OWNER:-}" ]]; then
   OWNER_LIST=("$OWNER")
@@ -113,13 +100,10 @@ if [[ ${#OWNER_LIST[@]} -eq 0 ]]; then
   exit 1
 fi
 
-# Repos to skip, as "owner/name" (e.g. evictedcucumber/some-repo). Extra entries
-# can be passed at run time via GH_BACKUP_IGNORE (space- or newline-separated),
-# which is appended to this list.
+# Repos to skip, as "owner/name".
 IGNORE_LIST=()
 
 if [[ -n "${GH_BACKUP_IGNORE:-}" ]]; then
-  # -d '' so the read spans newlines too; it returns non-zero at EOF (no NUL).
   read -r -d '' -a _extra_ignore <<< "$GH_BACKUP_IGNORE" || true
   IGNORE_LIST+=("${_extra_ignore[@]}")
 fi
@@ -144,8 +128,7 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 1
 fi
 
-# Normalise the output dir to an absolute path and confirm it is writable
-# *before* doing the expensive clone loop.
+# Fail fast, before the slow clone loop.
 mkdir -p -- "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd -- "$OUTPUT_DIR" && pwd)"
 if [[ ! -w "$OUTPUT_DIR" ]]; then
@@ -192,12 +175,10 @@ unset password_confirm
 # ---------------------------------------------------------------------------
 # Git transport: always HTTPS, authenticated by gh
 #
-# Clones/fetches never use SSH, whatever gh's git_protocol is, so no SSH key
-# (or hardware-key PIN/touch prompt) is needed. Exported via GIT_CONFIG_* so
-# it applies to every git command below (fetch, submodules) without touching
-# the user's git config:
-#   - gh is the only credential helper for github.com HTTPS;
-#   - SSH-style github.com URLs (e.g. in .gitmodules) are rewritten to HTTPS.
+# Never SSH, so no SSH key (or hardware-key PIN/touch prompt) is needed. Set via
+# GIT_CONFIG_* so it covers every git command below (fetch, submodules) without
+# touching the user's git config: gh is the only credential helper for
+# github.com, and SSH-style github.com URLs (e.g. in .gitmodules) become HTTPS.
 # ---------------------------------------------------------------------------
 
 export GIT_CONFIG_COUNT=4
@@ -214,11 +195,7 @@ export GIT_CONFIG_VALUE_3='ssh://git@github.com/'
 export GIT_TERMINAL_PROMPT=0
 
 # ---------------------------------------------------------------------------
-# Validate gh access
-#
-# Checks up front that the gh token can see everything it should, so a backup
-# that silently misses private repos is caught before the slow clone loop.
-# Problems are collected into ACCESS_ERRORS and reported together.
+# Validate gh access (problems are collected in ACCESS_ERRORS and reported together)
 # ---------------------------------------------------------------------------
 
 echo "Validating gh access..."
@@ -266,11 +243,10 @@ for owner in "${OWNER_LIST[@]}"; do
       continue
     fi
 
-    # Fails when not a member, and also when the org restricts OAuth apps or
-    # enforces SAML SSO and hasn't authorised the gh token; the API message
-    # says which.
-    # GitHub's own message here is often misleading (e.g. asking for
-    # admin:org when you simply aren't a member), so only SSO is surfaced.
+    # Fails when not a member, or when the org blocks OAuth apps or enforces SAML
+    # SSO without authorising the gh token. GitHub's message is often misleading
+    # (e.g. asking for admin:org when you simply aren't a member), so only SAML
+    # is singled out.
     if ! membership="$(gh api "user/memberships/orgs/$owner" --jq '.state' 2>&1)"; then
       if [[ "$membership" == *SAML* ]]; then
         ACCESS_ERRORS+=("$owner: the org enforces SAML SSO and this token isn't authorised for it: run 'gh auth refresh' and authorise $owner")
@@ -429,9 +405,8 @@ FAILED=()
 # Prepare a single cloned repo: fetch every tag, materialise a local branch
 # for every remote branch, pull in submodules.
 #
-# Runs in a subshell so `cd` stays scoped. Every critical step has an explicit
-# `|| exit 1` because `set -e` is suppressed for a function invoked as an
-# `if !` condition - a bare `git fetch` failure here would otherwise be lost.
+# Runs in a subshell so `cd` stays scoped. Each critical step needs `|| exit 1`
+# because `set -e` is off inside a function called as an `if !` condition.
 # ---------------------------------------------------------------------------
 
 prepare_repo() {
@@ -472,8 +447,7 @@ prepare_repo() {
 # ---------------------------------------------------------------------------
 
 for repo in "${REPOS[@]}"; do
-  # "owner/name" -> <owner>/<name>/ in the archive, so each owner's repos stay
-  # in their own folder and same-named repos across owners cannot collide.
+  # "owner/name" -> <owner>/<name>/, so same-named repos of different owners cannot collide.
   dest="${WORKDIR}/${repo}"
 
   echo
