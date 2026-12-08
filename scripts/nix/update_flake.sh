@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
 #
-# update_flake.sh
-#
-# Runs `nix flake update` for the flake in the current directory and commits
-# the resulting flake.lock change with the message
-# "chore(flake): sync YYYY-MM-DD". Never pushes.
-#
-# Refuses to run if the current directory has no flake.nix, is not inside a
-# git repo, has a gitignored flake.lock, or already has uncommitted changes to
-# flake.lock (so the sync commit never swallows unrelated work). Only
-# flake.lock is committed; other staged or unstaged changes are left alone.
-# If the lock changed and the calling shell has a direnv environment loaded,
-# runs `direnv reload` so it picks up the new lock.
-#
-# Usage:
-#   update_flake.sh [options]
-#
-# Options:
-#   -h, --help   Show this help.
+# Updates a flake's lock file and commits it. Never pushes.
 #
 # Requirements: nix (with flakes enabled), git; direnv (optional)
 #
@@ -25,10 +8,18 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: update_flake.sh [options]
+Usage: update_flake.sh [-h|--help]
 
 Run `nix flake update` for the flake in the current directory and commit the
 resulting flake.lock change as "chore(flake): sync YYYY-MM-DD". Never pushes.
+
+Refuses to run if the current directory has no flake.nix, is not inside a git
+repo, has a gitignored flake.lock, or already has uncommitted changes to
+flake.lock. Only flake.lock is committed; other staged or unstaged changes are
+left alone. If the lock changed and a direnv environment is loaded in the
+calling shell, runs `direnv reload`.
+
+Requirements: nix (with flakes enabled), git; direnv (optional).
 
 Options:
   -h, --help   Show this help.
