@@ -7,45 +7,27 @@
     Registers (creating or replacing) a Task Scheduler task named
     'AttachYubiKeyToWSL' with an event trigger on USB device-connect events
     (Microsoft-Windows-DriverFrameworks-UserMode/Operational, Event ID 2003).
-    That event fires for any USB device, not just a YubiKey -
-    attach_yubikey.ps1 itself no-ops when the connected device isn't a match,
-    so the broad trigger is safe.
+    That event fires for any USB device; attach_yubikey.ps1 no-ops when it
+    isn't a YubiKey.
 
     attach_yubikey.ps1 must already be deployed at
-    %USERPROFILE%\Documents\Scripts\attach_yubikey.ps1 - copy it there before
-    running this. That fixed path is resolved once here and baked into the
-    task's action.
+    %USERPROFILE%\Documents\Scripts\attach_yubikey.ps1.
 
-    The task runs as the registering user (Interactive logon, not SYSTEM)
-    with the highest privileges. It must run as the interactive user rather
-    than SYSTEM because `usbipd attach --wsl` shells out to wsl.exe, and
-    Microsoft Store WSL cannot be launched from Session 0 - a
-    SYSTEM/ServiceAccount task would register and "run" successfully but
-    silently fail to attach (see https://github.com/microsoft/WSL/issues/9231).
-    Running as the user means the task only fires while that user is logged
-    on interactively.
+    The task runs as the registering user (Interactive logon, not SYSTEM) with
+    the highest privileges, so it only fires while that user is logged on.
+    `usbipd attach --wsl` shells out to wsl.exe, which Microsoft Store WSL
+    cannot launch from Session 0 (https://github.com/microsoft/WSL/issues/9231).
 
-    The task's action launches wscript.exe against a small generated VBScript
-    wrapper (run_attach_yubikey_hidden.vbs, written into the same deployment
-    directory) instead of powershell.exe directly. powershell.exe's own
-    -WindowStyle Hidden isn't enough to keep the console fully invisible - the
-    console host still briefly flashes a window before the flag takes effect.
-    WScript.Shell.Run with an intWindowStyle of 0 launches the process without
-    ever creating a window in the first place. On every run the wrapper is
-    validated (present, UTF-16LE, expected content) and rewritten only if it is
-    missing, wrongly encoded, or out of date.
+    The action runs a generated VBScript wrapper
+    (run_attach_yubikey_hidden.vbs, in the same directory) through wscript.exe,
+    because powershell.exe -WindowStyle Hidden still flashes a console window.
+    Disabling Windows Script Host (see windows_setup.ps1) breaks it. Each
+    attach run is stopped after 5 minutes.
 
-    Re-running this script is safe/idempotent: Register-ScheduledTask -Force
-    replaces any existing task of the same name with the current definition,
-    enabling an already-enabled event log is a no-op, and the VBScript wrapper
-    is only rewritten when it has drifted.
+    Safe to re-run. -Remove unregisters the task and deletes the wrapper,
+    leaving attach_yubikey.ps1 in place. Supports -WhatIf/-Confirm.
 
-    Pass -Remove to unregister the task and delete the generated VBScript
-    wrapper. attach_yubikey.ps1 is left in place.
-
-    Supports -WhatIf / -Confirm: enabling the event log, writing the wrapper,
-    registering the task, and the -Remove teardown each report what they would
-    do and change nothing under -WhatIf.
+    Superseded; see the note for this script in the README.
 
 .PARAMETER Remove
     Unregister the scheduled task and delete the generated VBScript wrapper
@@ -63,8 +45,7 @@
 
 .NOTES
     Requirements: Windows, PowerShell 5.1+, Windows Task Scheduler
-    (ScheduledTasks module, built in), run elevated. attach_yubikey.ps1 must
-    already be deployed at %USERPROFILE%\Documents\Scripts\attach_yubikey.ps1.
+    (ScheduledTasks module, built in), run elevated.
 #>
 
 #Requires -Version 5.1
@@ -78,28 +59,18 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
 $TaskName = 'AttachYubiKeyToWSL'
 $TaskDescription = 'Runs attach_yubikey.ps1 to attach a connected YubiKey to WSL whenever a USB device is connected.'
 
-# Fixed deployment location, resolved to an absolute path here. The task
-# also runs as this same user (see principal below), so %USERPROFILE% at
-# registration time and at run time match.
 $ScriptsDir = Join-Path $env:USERPROFILE 'Documents\Scripts'
 $AttachScript = Join-Path $ScriptsDir 'attach_yubikey.ps1'
 
-# The task runs as this same user rather than SYSTEM - see .DESCRIPTION.
 $TaskUserId = "$env:USERDOMAIN\$env:USERNAME"
 
 $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $WScriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $HiddenWrapperScript = Join-Path $ScriptsDir 'run_attach_yubikey_hidden.vbs'
 
-# USB device-connect event: fires for any USB/PnP device, not just the
-# YubiKey - attach_yubikey.ps1 no-ops if the device that appeared isn't one.
 $EventLogName = 'Microsoft-Windows-DriverFrameworks-UserMode/Operational'
 $EventId = 2003
 
@@ -107,10 +78,6 @@ if (-not (Get-Module -ListAvailable -Name ScheduledTasks)) {
     Write-Error "Required module 'ScheduledTasks' not available."
     exit 1
 }
-
-# ---------------------------------------------------------------------------
-# Teardown (-Remove)
-# ---------------------------------------------------------------------------
 
 if ($Remove) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -133,10 +100,6 @@ if ($Remove) {
     exit 0
 }
 
-# ---------------------------------------------------------------------------
-# Sanity checks
-# ---------------------------------------------------------------------------
-
 if (-not (Test-Path -LiteralPath $AttachScript)) {
     Write-Error "attach_yubikey.ps1 not found at $AttachScript - copy it into that folder first."
     exit 1
@@ -151,10 +114,6 @@ if (-not (Test-Path -LiteralPath $WScriptExe)) {
     Write-Error "wscript.exe not found at expected path: $WScriptExe"
     exit 1
 }
-
-# ---------------------------------------------------------------------------
-# Ensure the source event log is enabled (it's off by default on some builds)
-# ---------------------------------------------------------------------------
 
 $log = Get-WinEvent -ListLog $EventLogName -ErrorAction SilentlyContinue
 if ($null -eq $log) {
@@ -179,12 +138,6 @@ if (-not $log.IsEnabled -and $PSCmdlet.ShouldProcess($EventLogName, 'Enable even
     }
 }
 
-# ---------------------------------------------------------------------------
-# Write / refresh the hidden-launch VBScript wrapper (see .DESCRIPTION for why
-# this exists instead of invoking powershell.exe directly from the task
-# action). It is validated on every run and only rewritten when it has drifted.
-# ---------------------------------------------------------------------------
-
 # VBScript string literals escape an embedded quote by doubling it.
 $innerCommandLine = "`"$PowerShellExe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$AttachScript`""
 $vbsEscapedCommandLine = $innerCommandLine -replace '"', '""'
@@ -195,8 +148,6 @@ objShell.Run "$vbsEscapedCommandLine", 0, True
 "@
 
 function Test-HiddenWrapper {
-    # $true only if the wrapper exists, is UTF-16LE (BOM), and matches
-    # $ExpectedContent (ignoring line-ending / trailing-whitespace differences).
     param(
         [Parameter(Mandatory)] [string] $Path,
         [Parameter(Mandatory)] [string] $ExpectedContent
@@ -247,10 +198,6 @@ elseif ($PSCmdlet.ShouldProcess($HiddenWrapperScript, 'Write VBScript wrapper'))
     Write-Output "VBScript wrapper (re)generated: $HiddenWrapperScript"
 }
 
-# ---------------------------------------------------------------------------
-# Build the task definition
-# ---------------------------------------------------------------------------
-
 # //B (batch mode) suppresses wscript's own error dialogs/prompts.
 $action = New-ScheduledTaskAction -Execute $WScriptExe `
     -Argument "//B `"$HiddenWrapperScript`""
@@ -262,10 +209,6 @@ $trigger.Subscription = @"
 "@
 $trigger.Enabled = $true
 
-# Interactive: runs in the user's own logon session (required for usbipd's
-# wsl.exe invocation to work - see .DESCRIPTION) with no stored password,
-# elevated automatically since the user must be an administrator. Only fires
-# while $TaskUserId is logged on interactively.
 $principal = New-ScheduledTaskPrincipal -UserId $TaskUserId -LogonType Interactive -RunLevel Highest
 
 # ExecutionTimeLimit caps a stuck usbipd/wsl.exe invocation so it can't block
@@ -274,10 +217,6 @@ $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-
-# ---------------------------------------------------------------------------
-# Register (idempotent: -Force replaces any existing task of the same name)
-# ---------------------------------------------------------------------------
 
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register scheduled task')) {
     $registerArgs = @{

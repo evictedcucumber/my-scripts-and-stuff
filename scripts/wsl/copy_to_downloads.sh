@@ -1,40 +1,12 @@
 #!/usr/bin/env bash
 #
-# copy_to_downloads.sh
-#
-# Copy a WSL file or directory into the Windows user's Downloads folder.
-#
-# The destination is resolved from the Windows "Shell Folders" registry entry
-# (so a redirected Downloads is honoured), falling back to
-# %USERPROFILE%\Downloads and finally /mnt/c/Users/$USER/Downloads. The copied
-# item keeps its own name; timestamps are preserved, mode/ownership are not
-# (they don't translate to the Windows filesystem).
-#
-# Usage:
-#   copy_to_downloads.sh [options] <wsl-path>
-#
-# Options:
-#   -d, --dest DIR   Destination directory (WSL or Windows path); overrides
-#                    autodetection. Also settable via WIN_DOWNLOADS_DIR.
-#   -f, --force      Replace an existing item of the same name at the
-#                    destination (otherwise the copy is refused). The existing
-#                    item is deleted with rm -rf before the copy.
-#   -n, --dry-run    Validate and show what would be copied (and replaced), but
-#                    change nothing.
-#   -v, --verbose    Pass -v to cp.
-#   -h, --help       Show this help.
-#
-# Environment:
-#   WIN_DOWNLOADS_DIR   Destination directory; same as --dest, which wins.
+# Copies a WSL file or directory into the Windows user's Downloads folder. The
+# copy keeps the item's name.
 #
 # Requirements: WSL (wslpath), coreutils. powershell.exe / cmd.exe are used for
 # Downloads-folder autodetection when present.
 #
 set -euo pipefail
-
-# ---------------------------------------------------------------------------
-# Args
-# ---------------------------------------------------------------------------
 
 DEST_OVERRIDE="${WIN_DOWNLOADS_DIR:-}"
 FORCE=false
@@ -52,13 +24,22 @@ Options:
   -d, --dest DIR   Destination directory (WSL or Windows path); overrides
                    autodetection. Also settable via WIN_DOWNLOADS_DIR.
   -f, --force      Replace an existing item of the same name at the destination
-                   (deleted with rm -rf first).
-  -n, --dry-run    Validate and show what would be copied, but change nothing.
+                   (deleted with rm -rf first); otherwise the copy is refused.
+  -n, --dry-run    Validate and show what would be copied (and replaced), but
+                   change nothing.
   -v, --verbose    Pass -v to cp.
   -h, --help       Show this help.
 
 Environment:
   WIN_DOWNLOADS_DIR   Destination directory; same as --dest, which wins.
+
+Without --dest, the Downloads folder is read from the Windows "Shell Folders"
+registry entry (so a redirected Downloads is honoured), falling back to
+%USERPROFILE%\Downloads and finally /mnt/c/Users/$USER/Downloads. Timestamps
+are kept; mode and ownership are not (they don't translate to Windows).
+
+Requirements: WSL (wslpath), coreutils. powershell.exe / cmd.exe are used for
+autodetection when present and are not needed with --dest or WIN_DOWNLOADS_DIR.
 EOF
 }
 
@@ -117,10 +98,6 @@ if [[ -z "$SRC" ]]; then
   exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# Sanity checks
-# ---------------------------------------------------------------------------
-
 if ! command -v wslpath >/dev/null 2>&1; then
   echo "Error: 'wslpath' not found - this script must be run inside WSL." >&2
   exit 1
@@ -141,10 +118,6 @@ if [[ "$SRC_ABS" == "/" || -z "$ITEM_NAME" || "$ITEM_NAME" == "/" ]]; then
   echo "Error: refusing to copy '$SRC' (cannot derive a target name)." >&2
   exit 1
 fi
-
-# ---------------------------------------------------------------------------
-# Resolve the destination directory
-# ---------------------------------------------------------------------------
 
 to_wsl_path() {
   # A drive-letter path (C:\..., C:/..., C:foo) goes through wslpath; anything
@@ -193,7 +166,6 @@ query_windows_downloads() {
 if [[ -n "$DEST_OVERRIDE" ]]; then
   DOWNLOADS_DIR="$(to_wsl_path "$DEST_OVERRIDE")"
 else
-  # Autodetection failing is not fatal: fall back to the conventional path.
   DOWNLOADS_DIR="$(query_windows_downloads || true)"
   if [[ -z "$DOWNLOADS_DIR" ]]; then
     DOWNLOADS_DIR="/mnt/c/Users/${USER:-$(id -un)}/Downloads"
@@ -213,10 +185,6 @@ if [[ ! -d "$DOWNLOADS_DIR" ]]; then
 fi
 
 DEST_PATH="${DOWNLOADS_DIR%/}/${ITEM_NAME}"
-
-# ---------------------------------------------------------------------------
-# Copy
-# ---------------------------------------------------------------------------
 
 if [[ "$SRC_ABS" == "$DEST_PATH" ]]; then
   echo "Error: source and destination are the same path: $DEST_PATH" >&2

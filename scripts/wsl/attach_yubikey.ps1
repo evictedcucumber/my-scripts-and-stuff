@@ -6,13 +6,11 @@
     Looks up the USB device matching a YubiKey VID:PID in `usbipd list` output
     and, if found and not already attached, attaches it to WSL with
     `usbipd attach --wsl`. If the device has never been shared it is bound
-    first (`usbipd bind`, a one-time persistent operation). Run from an
-    elevated Windows PowerShell prompt whenever the YubiKey needs to become
-    visible inside WSL (usbipd bind/attach require Administrator).
+    first (`usbipd bind`, a one-time persistent operation).
 
-    Supports -WhatIf / -Confirm: the bind and the attach are the only changes it
-    makes, and neither runs under -WhatIf. Finding nothing to attach (no matching
-    device, or already attached) is success and exits 0.
+    Supports -WhatIf/-Confirm. Exits 0 when nothing needs attaching.
+
+    Superseded; see the note for this script in the README.
 
 .EXAMPLE
     .\attach_yubikey.ps1
@@ -38,17 +36,9 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
 # Yubico YubiKey 5-series VID:PID (OTP+FIDO+CCID). Adjust for your key's
 # enabled interfaces if it differs.
 $VidPid = '1050:0407'
-
-# ---------------------------------------------------------------------------
-# Sanity checks
-# ---------------------------------------------------------------------------
 
 $usbipd = Get-Command -Name usbipd -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1
@@ -56,10 +46,6 @@ if (-not $usbipd) {
     Write-Error "Required command 'usbipd' not found in PATH. Install usbipd-win: https://github.com/dorssel/usbipd-win"
     exit 1
 }
-
-# ---------------------------------------------------------------------------
-# Find the device
-# ---------------------------------------------------------------------------
 
 $listOutput = & $usbipd.Source list
 if ($LASTEXITCODE -ne 0) {
@@ -94,10 +80,6 @@ if ($line -match '\bAttached\b') {
     Write-Output "YubiKey already attached to WSL (busid $busId)."
     exit 0
 }
-
-# ---------------------------------------------------------------------------
-# Bind (one-time) then attach
-# ---------------------------------------------------------------------------
 
 if ($line -match '\bNot shared\b') {
     Write-Output "YubiKey (busid $busId) is not shared; binding it now (one-time, persistent)..."
