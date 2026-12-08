@@ -14,7 +14,7 @@ Scheduler, winget, Windows Update). The reference implementations are
 
 - **PS-01 - MUST** - Target **Windows PowerShell 5.1**, the in-box `powershell.exe`,
   and stay compatible with PowerShell 7 unless the script declares
-  `#Requires -Version 7` and the README says so. Do not use 7-only syntax or
+  `#Requires -Version 7` and says so in its help. Do not use 7-only syntax or
   parameters: `??`, `??=`, `?.`, the ternary `? :`, the `&&` / `||` pipeline chain
   operators, `ForEach-Object -Parallel`, `-Encoding utf8NoBOM`, `Get-Content
   -AsByteStream`. *Why:* CI and the pre-commit hook run PSScriptAnalyzer under
@@ -41,7 +41,7 @@ Scheduler, winget, Windows Update). The reference implementations are
   values with `[Parameter(Mandatory)]`, `[ValidateSet()]`, `[ValidateRange()]`, and
   `[ValidatePattern()]` rather than checking by hand. Internal, self-relaunch
   parameters carry a `# Internal` comment in the block and are documented as
-  internal in `.PARAMETER` and the README (`windows_maintenance.ps1`:
+  internal in `.PARAMETER` (`windows_maintenance.ps1`:
   `-Relaunched`, `-RunStep`, `-RunDir`).
 
 ## Style
@@ -49,7 +49,8 @@ Scheduler, winget, Windows Update). The reference implementations are
 - **PS-10 - MUST** - Four-space indentation.
 - **PS-11 - MUST** - Braces: the opening brace is on the same line; `else`, `elseif`,
   `catch`, and `finally` start on a new line after the closing brace. Braces are
-  never omitted, even for one-line bodies.
+  never omitted, even for one-line bodies. An `if` used as an expression
+  (`$x = if (...) { 'a' } else { 'b' }`) may keep `else` on the closing-brace line.
 
   ```powershell
   try {
@@ -71,14 +72,14 @@ Scheduler, winget, Windows Update). The reference implementations are
   string is written `${name}:`, or PowerShell reads `$name:` as a scope or drive
   qualifier.
 - **PS-14 - MUST** - Use full cmdlet names and named parameters; no aliases (`gci`,
-  `%`, `?`, `iwr`, `curl`) and no positional parameters beyond the obvious first
-  one. Each helper function starts with a `#` comment inside its body stating
-  its purpose, and declares its parameters in an explicit `param()` block.
+  `%`, `?`, `iwr`, `curl`). Positional arguments are fine only for the one or two
+  obvious leading ones (`Join-Path $a 'b'`). Declare a helper function's
+  parameters in an explicit `param()` block, and comment the function only where
+  its name or signature doesn't make its use clear.
 - **PS-15 - SHOULD** - Prefer splatting (`@args`) or a pipeline/parenthesis continuation
-  over backtick line continuation for calls with many parameters. Existing
-  backtick continuations are tolerated; new code should not add more.
-- **PS-16 - SHOULD** - Follow the section skeleton in `GEN-15`, with the same 77-column
-  banner as Bash:
+  over backtick line continuation for calls with many parameters.
+- **PS-16 - MAY** - Divide a long script into sections with the banner comment from
+  `GEN-15`:
 
   ```powershell
   # ---------------------------------------------------------------------------
@@ -162,16 +163,13 @@ Scheduler, winget, Windows Update). The reference implementations are
      child's exit code;
   3. provides an opt-out (`-NoElevate`) under which the affected work is skipped
      and reported, not attempted;
-  4. is described in `.DESCRIPTION` and the README (`GEN-37`).
+  4. is described in `.DESCRIPTION` (`GEN-37`).
 
 ## Linting
 
 - **PS-60 - MUST** - `Invoke-ScriptAnalyzer -Severity Warning,Error` reports nothing
-  with the default rule set (the same command the `lefthook` hook and CI run).
+  with the default rule set (what the `lefthook` hook and CI run).
   Suppress a finding only with `[Diagnostics.CodeAnalysis.SuppressMessageAttribute()]`
   on the smallest enclosing scope, and add a comment giving the reason. The default
   rules do not check that a command exists, so Windows-only cmdlets do not trip
   the Linux CI run; do not contort the code to satisfy a linter about that.
-- **PS-61 - SHOULD** - Add a `PSUseCompatibleSyntax` check targeting 5.1 to catch
-  `PS-01` violations mechanically. Not enabled yet; see
-  [adoption.md](adoption.md).

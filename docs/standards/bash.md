@@ -23,30 +23,19 @@ WSL interop).
   Bash 3.2. *Why:* the scripts expand possibly-empty arrays under `set -u` and use
   `mapfile`, which need 4.4 / 4.0.
 - **SH-04 - MUST** - The header is a comment block directly after the shebang, then
-  `set -euo pipefail` directly after the header:
+  `set -euo pipefail` directly after the header. It holds a short description,
+  the requirements (`GEN-20`), and any non-obvious notes; options and environment
+  variables belong in `usage()` (`SH-31`), not here:
 
   ```bash
   #!/usr/bin/env bash
   #
-  # script_name.sh
-  #
   # What it does, in one to three sentences.
-  #
-  # Usage:
-  #   script_name.sh [options] <arg>
-  #
-  # Options:
-  #   -f, --force   What it does.
-  #   -h, --help    Show this help.
   #
   # Requirements: gh, git, jq
   #
   set -euo pipefail
   ```
-
-  `Usage`/`Options` are omitted for scripts that take neither arguments nor
-  environment variables; environment variables get an `Environment:` list.
-  `Requirements` is always present (`GEN-20`).
 - **SH-05 - MUST** - `set -euo pipefail` is present and is the first executable line.
   Do not turn it off (`set +e`) except around a single command, with a comment
   saying why. Do not rely on `set -e` for control flow (`SH-21`).
@@ -91,15 +80,15 @@ WSL interop).
   build a command in a string.
 - **SH-16 - MUST** - Print variable data with `printf '%s\n' "$var"`, not `echo`
   (`echo` may swallow `-n`/`-e` or interpret backslashes). `echo` is fine for
-  literal messages. No `echo -e`. Static multi-line text (usage) uses a heredoc
+  literal messages, including an `Error: ...` line that interpolates a value
+  (`SH-22`). No `echo -e`. Static multi-line text (usage) uses a heredoc
   with a quoted delimiter (`<<'EOF'`).
 - **SH-17 - MUST** - Put `--` before paths that come from a variable or from user
   input, so a leading `-` is not read as an option:
   `cp -- "$src" "$dst"`, `rm -rf -- "$path"`, `cd -- "$dir"`, `basename -- "$p"`.
 - **SH-18 - MUST NOT** - Delete a path built by concatenating a variable that might
   be empty (`rm -rf "$dir/"*`). Use `"${dir:?}"` or check the value first.
-- **SH-19 - SHOULD** - Follow the section skeleton in `GEN-15`, with the banner
-  rendered as a 77-column comment:
+- **SH-19 - MAY** - Divide a long script into sections with a banner comment (`GEN-15`):
 
   ```bash
   # ---------------------------------------------------------------------------
@@ -156,12 +145,13 @@ WSL interop).
   - rejects surplus positional arguments;
   - sets its defaults before the loop.
 - **SH-31 - SHOULD** - Text for `--help` comes from a `usage()` function printing a
-  quoted heredoc, kept in step with the header comment. Scripts that take no
+  quoted heredoc. It is the single source for the script's options, arguments,
+  and environment variables. Scripts that take no
   arguments SHOULD still answer `-h`/`--help` and SHOULD reject unexpected
   arguments rather than ignoring them.
 - **SH-32 - MUST** - Environment-variable configuration is written
-  `NAME="${NAME:-default}"` in the `Config` section, documented in the header and
-  README (`GEN-40`), and validated up front. Secrets come from the environment,
+  `NAME="${NAME:-default}"` in the `Config` section, documented in `usage()`
+  (`GEN-40`), and validated up front. Secrets come from the environment,
   never from a positional argument (`GEN-41`).
 - **SH-33 - MUST** - Do not depend on the working directory. When the script needs a
   sibling file, resolve its own directory with
@@ -181,5 +171,3 @@ WSL interop).
 
   Where a script uses `source`, add a `# shellcheck source=...` directive so `-x`
   can follow it.
-- **SH-51 - MAY** - Format with `shfmt -i 2 -ci`. Not required yet; see
-  [adoption.md](adoption.md).

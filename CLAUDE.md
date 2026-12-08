@@ -42,9 +42,11 @@ helper scripts that only make sense alongside them) go in `configs/<name>/`
 instead. Any `.ps1`/`.sh` in there still follows the standards below and is
 linted the same way.
 
-Per-script usage, config, and requirements live in [README.md](README.md), not
-here — add a section there for every new script. This file covers conventions
-for writing/maintaining scripts, not how to use them.
+Each script's options, config, and requirements live in its own help (`usage()`
+for bash, comment-based help for PowerShell). [README.md](README.md) gets a
+short entry per script (a description, a run example, any one-time setup) that
+points to `--help` / `Get-Help`; add one for every new script. This file covers
+conventions for writing/maintaining scripts, not how to use them.
 
 ## Dev environment
 

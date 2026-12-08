@@ -44,24 +44,14 @@ for how to read the rule keywords and IDs.
   `autocrlf` will introduce them.
 - **GEN-12 - MUST** - Indentation is spaces: 2 per level in Bash, 4 per level in
   PowerShell.
-- **GEN-13 - SHOULD** - Wrap comments and prose at 80 columns and keep code within
-  about 100. Long string literals, URLs, and `param` lines may exceed it. There is
-  no hard limit.
+- **GEN-13 - SHOULD** - Keep lines to about 100 columns. Long string literals, URLs,
+  and `param` lines may exceed it; there is no hard limit.
 - **GEN-14 - MUST** - Comments explain **why**, not what. No commented-out code. A
   `TODO` says what is left to do and why.
-- **GEN-15 - SHOULD** - Divide a script into sections with the house banner: a
-  comment line of `# ` plus 75 hyphens (77 columns), a `# Title` line, and a
-  closing banner line. Use the same skeleton in both languages, omitting sections
-  that don't apply:
-
-  1. Header (`SH-04` / `PS-03`)
-  2. Strict mode / `set -euo pipefail`
-  3. Arguments (`SH-30`) / parameters (`PS-05`)
-  4. Config (`GEN-40`)
-  5. Helper functions
-  6. Sanity checks (`GEN-31`)
-  7. The work, in execution order
-  8. Failure summary and `Done.` line (`GEN-51`)
+- **GEN-15 - MAY** - Divide a long script into sections with a banner comment (a
+  `# ` line of 75 hyphens, a `# Title` line, a closing hyphen line), in the same
+  form in both languages. Skip a banner that only restates the section name, and
+  skip it in a short script.
 - **GEN-16 - MUST** - Shell scripts are committed executable (git mode `100755`);
   `.ps1` files and data files are `100644`. *Why:* the Bash scripts are invoked as
   commands; PowerShell scripts run on Windows, where the mode is meaningless.
@@ -69,20 +59,18 @@ for how to read the rule keywords and IDs.
 ## Documentation
 
 - **GEN-20 - MUST** - Every script opens with a header in its language's native
-  form (`SH-04`, `PS-03`) covering:
-  - what it does, in one to three sentences;
-  - how to invoke it, if it takes arguments, options, or environment variables;
-  - its **requirements**: tools, OS, privileges, network access, accounts;
-  - anything surprising or destructive it does (`GEN-35`).
+  form (`SH-04`, `PS-03`) holding a short description, its **requirements** (tools,
+  OS, privileges, network access, accounts), and anything non-obvious or
+  destructive it does (`GEN-35`). Options and environment variables are documented
+  once, in the script's help (`usage()` in Bash, comment-based help in PowerShell).
 - **GEN-21 - MUST** - [README.md](../../README.md) has a `## scripts/<category>/<file>`
-  section for every script, covering purpose, a usage example, every option or
-  environment variable, and requirements. Add or update it in the same commit as
-  the script. The script's own help output is the source of truth; the README must
-  not disagree with it.
+  section for every script: a short description, one or more run examples, any
+  one-time setup, and a pointer to `--help` (Bash) or `Get-Help -Full`
+  (PowerShell). Options and environment variables live only in the help. Add or
+  update the section in the same commit as the script.
 - **GEN-22 - MUST** - [CLAUDE.md](../../CLAUDE.md)'s layout tree is updated whenever
   a script is added, moved, renamed, or removed.
-- **GEN-23 - MUST** - Requirements listed in the header, in the README, and in
-  `flake.nix` (`GEN-60`) agree with each other.
+- **GEN-23 - MUST** - Requirements listed in the header and in `flake.nix` (`GEN-60`) agree with each other.
 
 ## Behaviour
 
@@ -107,7 +95,7 @@ for how to read the rule keywords and IDs.
 - **GEN-34 - SHOULD** - Be safe to re-run. A second run either reaches the same end
   state or fails cleanly before changing anything.
 - **GEN-35 - MUST** - Document destructive or system-wide side effects and their
-  blast radius in the header and README (for example, "cleanmgr ... **empties the
+  blast radius in the script's help (for example, "cleanmgr ... **empties the
   Recycle Bin**" and runs against every fixed drive).
 - **GEN-36 - SHOULD** - Scripts that delete, overwrite, or register persistent state
   offer a way to preview: `-WhatIf` in PowerShell (`PS-50`); `--dry-run` in Bash
@@ -115,7 +103,7 @@ for how to read the rule keywords and IDs.
 - **GEN-37 - MUST** - No implicit privilege escalation. A script that needs
   Administrator/root says so up front: `#Requires -RunAsAdministrator` when it is
   always required; otherwise documented, prompted self-elevation with an opt-out
-  (`PS-51`). Bash scripts MUST NOT call `sudo` unless the header and README say so.
+  (`PS-51`). Bash scripts MUST NOT call `sudo` unless the script's help says so.
 - **GEN-38 - MUST NOT** - Persistently weaken system security (execution policy,
   Defender exclusions, UAC, firewall rules, world-writable permissions), and never
   download-and-execute remote code (`curl ... | sh`, `iwr ... | iex`). Installing a
@@ -133,12 +121,11 @@ for how to read the rule keywords and IDs.
   locations, limits) live in a clearly labelled `Config` section near the top, not
   scattered through the logic. Bash exposes per-run overrides as environment
   variables with a default (`SH-32`); PowerShell exposes them as parameters
-  with defaults. Every one is documented in the header and README.
+  with defaults. Every one is documented in the script's help.
 - **GEN-41 - MUST NOT** - Commit, hard-code, print, or log secrets (tokens,
   passwords, keys). Take them from an environment variable or an interactive prompt
   (`SecureString`/`Get-Credential` in PowerShell), never a positional argument.
-  When a tool forces a secret onto its command line (`7z -p...`), say so in the
-  header and README, as `github_backup.sh` does.
+  When a tool forces a secret onto its command line (`7z -p...`), say so in the script's help, as `github_backup.sh` does.
 - **GEN-42 - MUST** - Local, untracked config (for example `winget_ignore.txt`) is
   listed in `.gitignore`; only its `.sample` template is committed (`GEN-05`). A
   missing local config file is treated as "empty/defaults", not an error, unless
@@ -162,8 +149,7 @@ for how to read the rule keywords and IDs.
 - **GEN-60 - MUST** - Every third-party tool a Linux/WSL script calls is listed in
   `devShells.default.packages` in [flake.nix](../../flake.nix) and named in the
   script's header. Tools the flake cannot supply (Windows-side 7-Zip, usbipd-win,
-  winget, the `PSWindowsUpdate` module) are documented in the header and README
-  instead.
+  winget, the `PSWindowsUpdate` module) are documented in the header instead.
 - **GEN-61 - MUST** - Detect missing dependencies up front, before doing any work,
   with a message that names the missing tool (`Error: required command 'jq' not
   found in PATH.`). Use `command -v` in Bash and `Get-Command` in PowerShell.
@@ -181,28 +167,10 @@ for how to read the rule keywords and IDs.
 
 ## Version control
 
-- **GEN-80 - MUST** - Commit messages use Conventional Commits:
-  `type(scope): summary`. Types in use: `feat`, `fix`, `docs`, `ci`, `chore`
-  (also `refactor` and `test` when applicable). Scope is optional and is usually
-  the category directory or area (`maintenance`, `wsl`, `flake`, `standards`).
-  Summary is lower-case imperative, no trailing period, about 72 characters or
-  fewer. `chore(flake): sync YYYY-MM-DD` is the flake-lock refresh.
+- **GEN-80 - MUST** - Commit messages use Conventional Commits
+  (`type(scope): summary`).
 - **GEN-81 - MUST** - A script, its README section, and the CLAUDE.md layout entry
   (`GEN-21`, `GEN-22`) change in the same commit.
-- **GEN-82 - MUST** - Scripts pass the linters (`shellcheck -x`, PSScriptAnalyzer)
-  before they are committed. The `lefthook` pre-commit hooks and the CI workflows
-  run the same checks.
-
-## Checklist for a new or changed script
-
-1. Path and name follow `GEN-01`/`GEN-02`; file is ASCII, LF, correct mode.
-2. Header lists purpose, usage, requirements, and side effects.
-3. Shebang/strict mode (Bash) or help block, `#Requires`, strict mode (PowerShell)
-   are in place.
-4. Dependencies are checked up front and are in `flake.nix` where Nix can provide
-   them.
-5. Failure paths exit non-zero; batch loops collect failures.
-6. Nothing destructive happens without `--force`/`-Force`; secrets stay out of argv,
-   logs, and the repo.
-7. README section and CLAUDE.md layout entry are added or updated.
-8. Linters pass; commit message follows `GEN-80`.
+- **GEN-82 - MUST** - Scripts pass the linters (`SH-50`, `PS-60`) before they are
+  committed. The `lefthook` pre-commit hooks and the CI workflows run the same
+  checks.
