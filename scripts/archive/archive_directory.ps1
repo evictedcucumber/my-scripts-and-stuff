@@ -1,37 +1,31 @@
 <#
 .SYNOPSIS
-    Compresses the contents of a directory into a maximum-compression,
-    password-encrypted 7-Zip archive placed in the current user's Downloads
-    folder, named YYYY-MM-DD.7z.
+    Compresses the contents of a directory into a password-encrypted 7-Zip
+    archive named YYYY-MM-DD.7z.
 
 .DESCRIPTION
-    Recursively archives the contents of the given directory - names are stored
-    relative to that directory, so archiving C:\projects\foo puts "bar\baz" at
-    the archive root, not "foo\bar\baz" - into a .7z file using 7-Zip's
-    strongest lossless settings: LZMA2, ultra level (-mx=9), maximum fast bytes
-    (-mfb=273), a large dictionary, a solid archive, and sort-by-type.
+    Archives the contents of the given directory recursively, with names stored
+    relative to it, so archiving C:\projects\foo puts "bar\baz" at the archive
+    root, not "foo\bar\baz". Uses 7-Zip's strongest lossless settings:
+    max-compression, solid, encrypted headers.
 
     Prompts for a password (twice, must not be empty) and encrypts the
-    archive's contents and file names with it (-mhe=on). The password is
-    passed to 7-Zip on stdin, never on the command line.
+    archive's contents and file names with it. The password is passed to 7-Zip
+    on stdin, never on the command line.
 
-    The archive is written to the user's Downloads folder - resolved from the
-    Downloads known-folder registry entry, falling back to
-    %USERPROFILE%\Downloads - as <YYYY-MM-DD>.7z using today's local date. If
-    that name already exists a _2, _3, ... suffix is added, unless -Force is
-    given, in which case the existing archive is replaced.
+    The archive is named <YYYY-MM-DD>.7z using today's local date. If that name
+    already exists a _2, _3, ... suffix is added, unless -Force is given.
 
-    7-Zip is located on PATH (7z / 7za) or at a standard 7-Zip install path
-    under %ProgramFiles%.
+    Supports -WhatIf and -Confirm.
 
 .PARAMETER Path
-    The directory to archive. Required; accepts a relative or absolute path.
-    Its contents are archived; the directory's own name is not kept as a path
-    prefix inside the archive.
+    Directory whose contents to archive; must not be empty. Its own name is not
+    stored.
 
 .PARAMETER DestinationDirectory
-    Where to write the archive. Defaults to the current user's Downloads
-    folder.
+    Where to write the archive; created if missing. Defaults to the current
+    user's Downloads folder, resolved from the Downloads known-folder registry
+    entry and falling back to %USERPROFILE%\Downloads.
 
 .PARAMETER DictionarySize
     LZMA2 dictionary size (e.g. 64m, 128m, 256m, 512m, 1g). A larger
@@ -55,14 +49,10 @@
 
 .NOTES
     Requirements: Windows, PowerShell 5.1+, 7-Zip (https://www.7-zip.org)
-    installed and on PATH or under %ProgramFiles%\7-Zip.
+    on PATH (7z / 7za) or under %ProgramFiles%\7-Zip.
 
     Compression is CPU- and RAM-heavy at these settings (see -DictionarySize).
-    Multithreading is left at 7-Zip's default; -mmt=off can squeeze out a
-    fraction more ratio at a large time cost. Filesystem metadata such as NTFS
-    ACLs, alternate data streams, and creation/access timestamps is not
-    captured - add 7-Zip's -sni / -sna / -mtc=on / -mta=on switches to
-    $sevenZipArgs if you need them.
+    ACLs, alternate streams and creation/access times are not preserved.
 #>
 
 #Requires -Version 5.1
@@ -83,10 +73,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 function Get-DownloadsFolder {
     # Downloads is a known folder and can be redirected, so prefer the shell
     # folders registry entry over assuming %USERPROFILE%\Downloads.
@@ -105,8 +91,6 @@ function Get-DownloadsFolder {
 }
 
 function Resolve-SevenZip {
-    # Finds 7-Zip: PATH first (7z, 7za), then the standard install folders under
-    # Program Files. Returns the full path, or $null when it is not installed.
     foreach ($name in '7z', '7za') {
         $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1
@@ -126,10 +110,6 @@ function Resolve-SevenZip {
 
     return $null
 }
-
-# ---------------------------------------------------------------------------
-# Resolve inputs
-# ---------------------------------------------------------------------------
 
 $sevenZip = Resolve-SevenZip
 if (-not $sevenZip) {
@@ -161,10 +141,7 @@ if ($sourcePath -match '^[A-Za-z]:$') {
     $sourcePath += '\'
 }
 
-# Archive the directory's *contents*, not the directory itself: 7-Zip stores
-# names relative to the folder that holds the wildcard, so "<dir>\*" yields
-# "subdir\file", not "<dir>\subdir\file". PowerShell passes "*" through
-# literally (no shell glob), so 7-Zip does its own expansion and still picks up
+# The wildcard makes 7-Zip store names relative to the directory and include
 # hidden/dotfile entries.
 $sourceSpec = Join-Path $sourcePath '*'
 
@@ -179,10 +156,6 @@ $DestinationDirectory =
 if (($DestinationDirectory + '\').StartsWith($sourcePath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     Write-Warning "Destination is inside the source directory; 7-Zip skips the archive itself, but a separate destination is cleaner."
 }
-
-# ---------------------------------------------------------------------------
-# Pick an archive name (YYYY-MM-DD.7z, with a _N suffix on collision)
-# ---------------------------------------------------------------------------
 
 $dateStamp = Get-Date -Format 'yyyy-MM-dd'
 $archivePath = Join-Path $DestinationDirectory "$dateStamp.7z"
@@ -201,14 +174,7 @@ if (Test-Path -LiteralPath $archivePath) {
     }
 }
 
-# ---------------------------------------------------------------------------
-# Compress
-# ---------------------------------------------------------------------------
-
-# Strongest lossless 7z settings: LZMA2, ultra level, max fast bytes, large
-# dictionary, solid archive, sort-by-type, and compress files open for writing.
-# -p with no value makes 7-Zip read the password from stdin as UTF-8
-# (-sccUTF-8), and -mhe=on encrypts the file names too.
+# -p with no value makes 7-Zip read the password from stdin.
 $sevenZipArgs = @(
     'a'
     '-t7z'
