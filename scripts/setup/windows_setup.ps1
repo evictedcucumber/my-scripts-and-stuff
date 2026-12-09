@@ -1,18 +1,20 @@
 <#
 .SYNOPSIS
-    Sets up and configures a Windows host: enables and disables Windows
-    optional features, installs winget packages, and applies the registry,
-    service, app and other tweaks listed in the configuration section of this
-    script (a port of the WinUtil tweaks, preferences and update profile in
-    use).
+    Sets up a Windows host: optional features, winget packages, registry/service/app/network/Defender hardening and tweaks, and the O&O ShutUp10++ import.
 
 .DESCRIPTION
-    Runs each setup step in turn. A step that fails is reported and the rest
-    still run; within a step, one failing item doesn't stop the others. An
-    OK / FAIL / SKIP summary is printed at the end, and the script exits
-    non-zero if any step failed. A step with nothing configured is skipped.
-    The script never reboots or restarts Explorer; it says when a restart is
-    needed.
+    What it sets is listed in the configuration section of this script, a port
+    of the WinUtil tweaks, preferences and update profile in use.
+
+    A step that fails is reported and the rest still run; within a step, one
+    failing item doesn't stop the others. An OK / FAIL / SKIP summary is
+    printed at the end, and the script exits non-zero if any step failed. A
+    step with nothing configured is skipped. The script never reboots or
+    restarts Explorer; it says when a restart is needed.
+
+    Idempotent: re-run it now and then to put back anything missing. Each run
+    only changes what differs from the configuration. Steps 11, 13, 14, 23 and
+    24 run every time but leave the same end state. Supports -WhatIf.
 
     Steps:
        1. Windows optional features - enables each feature in $WindowsFeatures
@@ -26,11 +28,20 @@
        3. Registry settings - writes each entry in $RegistrySettings, creating
           the key if needed (a value with the wrong data or type is
           overwritten), then deletes each value in $RemovedRegistryValues.
-          HKCU entries apply to the account running the script.
-       4. Service startup types - sets each service in $ServiceStartupTypes.
-          Running services are not stopped or started; the new type applies
-          from the next boot. A service that doesn't exist is reported and
-          skipped.
+          HKCU entries apply to the account running the script. Notable
+          effects:
+          - RunAsPPL (LSA protection) is UEFI-locked once active; undoing it
+            needs Microsoft's LSA Protected Process Opt-out tool. It and
+            several others need a restart.
+          - Windows Script Host (wscript/cscript) is disabled, which breaks
+            register_yubikey_attach_task.ps1's VBScript wrapper.
+          - Windows Update is pinned to the installed feature version (quality
+            updates and drivers still install until that version ends
+            service).
+       4. Service startup types - sets each service in $ServiceStartupTypes
+          (sshd and LanmanServer are disabled). Running services are not
+          stopped or started; the new type applies from the next boot. A
+          service that doesn't exist is reported and skipped.
        5. Remove app packages - removes each package in $RemovedAppxPackages
           for all users, closing its running processes first. System packages
           Windows marks as non-removable are reported and skipped.
@@ -73,33 +84,18 @@
       21. Firewall hardening - Set: logs blocked traffic (16 MB) on every
           profile, blocks all inbound on the Public profile, and sets the
           interfaces in $PrivateNetworkInterfaces to Private.
-      22. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers, sets
-          them as the IPv4 DNS servers of every physical adapter, and turns
-          DoH on per adapter.
+      22. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers
+          (1.1.1.1, 1.0.0.1), sets them as the IPv4 DNS servers of every
+          physical adapter, and turns DoH on per adapter, with no fallback to
+          plain UDP.
       23. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
           from $ShutUp10Url, runs it only if O&O Software GmbH's signature
           is valid, imports $ShutUp10ConfigPath with /quiet and no restore
-          point (/nosrp), then deletes it.
+          point (/nosrp), then deletes it. To refresh that file, re-export
+          from O&O ShutUp10++ (File menu) into
+          configs\ooshutup10\ooshutup10.cfg.
       24. Temporary files - Remove: deletes the contents of %TEMP% and
           %SystemRoot%\Temp on every run, skipping files in use.
-
-    Idempotent: meant to be re-run now and then to put back anything missing.
-    Each run only changes what differs from the configuration; everything
-    else is left alone. Steps 11, 13, 14, 23 and 24 run every time, but leave
-    the same end state.
-
-    Hardening (the "Hardening" registry values and steps 16-22) has side
-    effects worth knowing:
-    - RunAsPPL (LSA protection) is UEFI-locked once active; undoing it needs
-      Microsoft's LSA Protected Process Opt-out tool. It and several others
-      need a restart.
-    - The Public network profile blocks all inbound connections.
-    - Physical adapters' DNS is set to Cloudflare (1.1.1.1, 1.0.0.1) over
-      HTTPS, with no fallback to plain UDP.
-    - Windows Script Host is disabled (wscript/cscript), and the sshd and
-      Server (LanmanServer) services are disabled.
-    - Windows Update is pinned to the installed feature version (quality
-      updates and drivers still install until that version ends service).
 
 .EXAMPLE
     .\windows_setup.ps1
@@ -114,10 +110,10 @@
 .NOTES
     Requirements: Windows 10/11 (Pro or above for Hyper-V and Sandbox),
     Windows PowerShell 5.1 (the Appx module is unreliable under PowerShell 7),
-    Administrator, the in-box DISM, Appx, ScheduledTasks, NetAdapter and
-    NetworkTransition modules, winget (App Installer) for the package step,
-    and internet access for the Adobe block list and O&O ShutUp10++. The
-    O&O config is read from configs\ooshutup10 in this repo.
+    Administrator, the in-box Windows modules it calls, winget (App Installer)
+    for the package step, and internet access for the Adobe block list and
+    O&O ShutUp10++. The O&O config is read from configs\ooshutup10 in this
+    repo.
 #>
 
 #Requires -Version 5.1
@@ -128,10 +124,6 @@ param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
 
 # Windows optional feature names to enable
 # (Get-WindowsOptionalFeature -Online | Sort-Object FeatureName lists them).
@@ -162,7 +154,6 @@ $WindowsFeatures = @(
     'SearchEngine-Client-Package'               # Windows Search
 )
 
-# Windows optional feature names to disable; a feature this Windows doesn't have counts as disabled.
 $DisabledWindowsFeatures = @(
     'Recall'                                    # Windows AI - Disable And Remove
 )
@@ -369,10 +360,9 @@ $RegistrySettings = @(
 
     # --- Windows Update: Recommended ---
 
-    # Drivers still come through Windows Update; this only blocks manufacturer apps and icons.
+    # Blocks manufacturer apps and icons only, not drivers.
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata'; Name = 'PreventDeviceMetadataFromNetwork'; Value = 1; Type = 'DWord' }
-    # Stay on the current feature version (still gets quality updates) until it reaches end of
-    # service, then Windows moves it on. Feature deferrals are ignored while a version is pinned.
+    # Stay on the current feature version until it reaches end of service, then Windows moves it on.
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'TargetReleaseVersion'; Value = 1; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ProductVersion'; Value = $TargetProductVersion; Type = 'String' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'TargetReleaseVersionInfo'; Value = $TargetReleaseVersionInfo; Type = 'String' }
@@ -445,7 +435,7 @@ $RemovedRegistryValues = @(
     # S3 Sleep - Off
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'; Name = 'PlatformAoAcOverride' }
 
-    # Settings Home Page - On: one machine-wide SettingsPageVisibility (set above) instead of WinUtil's per-user one
+    # Settings Home Page - On (see the WinUtil deviations above)
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'SettingsPageVisibility' }
 
     # System Tray Battery Percentage - Off
@@ -459,9 +449,8 @@ $RemovedRegistryValues = @(
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'; Name = 'DeferFeatureUpdatesPeriodInDays' }
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'; Name = 'DeferQualityUpdatesPeriodInDays' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'NoAutoRebootWithLoggedOnUsers' }
-    # Keeps automatic installation (WinUtil sets 3, download and notify).
+    # Automatic installation and drivers come through Windows Update (see the WinUtil deviations above).
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'AUOptions' }
-    # Drivers come through Windows Update; feature deferrals are ignored while a version is pinned.
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontPromptForWindowsUpdate' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DontSearchWindowsUpdate' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'; Name = 'DriverUpdateWizardWuSearchEnabled' }
@@ -509,7 +498,6 @@ $AsrRules = [ordered]@{
     'c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb' = 2  # Use of copied or impersonated system tools
 }
 
-# Audit policy subcategories to turn on; existing auditing is never reduced.
 $AuditSubcategories = @(
     @{ Name = 'Process Creation'; Guid = '{0CCE922B-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
     @{ Name = 'Logon'; Guid = '{0CCE9215-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $true }
@@ -521,10 +509,8 @@ $AuditSubcategories = @(
     @{ Name = 'Authentication Policy Change'; Guid = '{0CCE9230-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
 )
 
-# Network interfaces set to the Private profile (the Hyper-V NAT switch shows up as an unidentified Public network).
 $PrivateNetworkInterfaces = @('vEthernet (NixHomelabDev)')
 
-# DNS over HTTPS servers (also set as the IPv4 DNS servers of every physical adapter).
 $DohServers = @(
     @{ Address = '1.1.1.1'; Template = 'https://cloudflare-dns.com/dns-query' }
     @{ Address = '1.0.0.1'; Template = 'https://cloudflare-dns.com/dns-query' }
@@ -538,7 +524,6 @@ $RemovedAppxPackages = @(
     'Microsoft.MicrosoftOfficeHub'              # Windows AI - Disable And Remove
 )
 
-# Scheduled task folders whose disabled tasks are enabled (Windows Update: Recommended).
 $WindowsUpdateTaskPaths = @(
     '\Microsoft\Windows\InstallService\*'
     '\Microsoft\Windows\UpdateOrchestrator\*'
@@ -561,15 +546,10 @@ $ShutUp10Signer = 'CN=O&O Software GmbH, O=O&O Software GmbH, L=Berlin, S=Berlin
 $ShutUp10Issuer = 'CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O="DigiCert, Inc.", C=US'
 $ShutUp10ConfigPath = Join-Path $PSScriptRoot '..\..\configs\ooshutup10\ooshutup10.cfg'
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 $script:Results = [System.Collections.Generic.List[object]]::new()
 $script:RestartNeeded = $false
 
 function Invoke-SetupStep {
-    # Runs one step, records OK / FAIL / SKIP, and never lets a failure stop the run.
     param(
         [Parameter(Mandatory)]
         [string]$Name,
@@ -600,7 +580,6 @@ function Invoke-SetupStep {
 }
 
 function Enable-OptionalFeature {
-    # Enables one Windows optional feature and its parents, without restarting.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -619,7 +598,6 @@ function Enable-OptionalFeature {
 }
 
 function Disable-OptionalFeature {
-    # Disables one Windows optional feature, without restarting.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -638,7 +616,6 @@ function Disable-OptionalFeature {
 }
 
 function Install-WingetPackage {
-    # Installs one winget package by exact id; an already-installed package counts as success.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -671,7 +648,6 @@ function Install-WingetPackage {
 }
 
 function Set-RegistrySetting {
-    # Writes one registry value, creating its key if needed; skips values already set.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -709,7 +685,6 @@ function Set-RegistrySetting {
 }
 
 function Remove-RegistrySetting {
-    # Deletes one registry value if it exists.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -732,7 +707,6 @@ function Remove-RegistrySetting {
 }
 
 function Set-ServiceStartupType {
-    # Sets one service's startup type; a service that doesn't exist is reported and left out.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -824,7 +798,6 @@ function Remove-CoreAiPackage {
 }
 
 function Enable-WindowsUpdateTask {
-    # Enables the disabled scheduled tasks in $WindowsUpdateTaskPaths; a task Windows protects is warned about.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -854,7 +827,6 @@ function Enable-WindowsUpdateTask {
 }
 
 function Disable-AdapterIpv6 {
-    # Unbinds IPv6 (ms_tcpip6) from every network adapter it is bound to.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -884,7 +856,6 @@ function Disable-AdapterIpv6 {
 }
 
 function Disable-Teredo {
-    # Turns the Teredo IPv6 tunnel off (netsh interface teredo set state disabled).
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -966,7 +937,6 @@ function Set-AdobeHostsBlock {
 }
 
 function Block-RazerInstaller {
-    # Empties %SystemRoot%\Installer\Razer and denies Everyone write access, so Razer software can't auto-install.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1014,7 +984,6 @@ function Enable-ClassicContextMenu {
 }
 
 function Disable-Hibernation {
-    # Turns hibernation off and deletes hiberfil.sys (a no-op when already off).
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1029,7 +998,6 @@ function Disable-Hibernation {
 }
 
 function Deny-StoreSearchDatabase {
-    # Blocks the Microsoft Store's recommended search results by denying all access to its store.db.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1051,7 +1019,6 @@ function Deny-StoreSearchDatabase {
 }
 
 function Disable-FolderTypeDiscovery {
-    # Stops File Explorer guessing folder types: resets saved folder views and sets a generic view for all folders.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1134,7 +1101,7 @@ function Set-AsrRule {
 }
 
 function Set-DefenderNetworkCloudProtection {
-    # Turns on Defender network protection, High cloud block level and a 50 s cloud timeout; stricter existing values are kept.
+    # Stricter existing values are kept.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1174,7 +1141,7 @@ function Set-DefenderNetworkCloudProtection {
 }
 
 function Set-PasswordPolicy {
-    # Sets the local minimum password length (14) and lockout threshold (10) with net accounts; stricter existing values are kept.
+    # Stricter existing values are kept.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1208,7 +1175,6 @@ function Set-PasswordPolicy {
 }
 
 function Set-AuditPolicy {
-    # Turns on the success/failure auditing in $AuditSubcategories where it is missing; never turns any off.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1254,7 +1220,6 @@ function Set-AuditPolicy {
 }
 
 function Set-SmbClientHardening {
-    # Requires SMB signing and encryption on the client and blocks outbound NTLM over SMB.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1281,7 +1246,6 @@ function Set-SmbClientHardening {
 }
 
 function Set-FirewallHardening {
-    # Logs blocked traffic on every profile, blocks all inbound on Public, and marks listed interfaces Private.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1342,7 +1306,6 @@ function Set-FirewallHardening {
 }
 
 function Set-DohSetting {
-    # Registers the $DohServers, points every physical adapter's IPv4 DNS at them, and turns DoH on per adapter.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1416,7 +1379,7 @@ function Set-DohSetting {
 }
 
 function Import-ShutUp10Config {
-    # Downloads O&O ShutUp10++, checks its signature, and imports $ShutUp10ConfigPath with it.
+    # Runs the downloaded exe only if its signature is valid.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1476,7 +1439,6 @@ function Import-ShutUp10Config {
 }
 
 function Clear-TempFolder {
-    # Deletes the contents of the user and Windows temp folders, skipping files in use.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
@@ -1503,10 +1465,6 @@ function Clear-TempFolder {
         Write-Output "Emptied: $folder ($skipped items in use or read-only, skipped)"
     }
 }
-
-# ---------------------------------------------------------------------------
-# Steps
-# ---------------------------------------------------------------------------
 
 $featuresSkip = ''
 if ($WindowsFeatures.Count -eq 0 -and $DisabledWindowsFeatures.Count -eq 0) {
@@ -1666,10 +1624,6 @@ Invoke-SetupStep -Name 'Firewall hardening - Set' -Action { Set-FirewallHardenin
 Invoke-SetupStep -Name 'DNS over HTTPS (Cloudflare) - Set' -Action { Set-DohSetting }
 Invoke-SetupStep -Name 'O&O ShutUp10++ settings - Import' -Action { Import-ShutUp10Config }
 Invoke-SetupStep -Name 'Temporary files - Remove' -Action { Clear-TempFolder }
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
 
 Write-Output ''
 Write-Output 'Summary:'
