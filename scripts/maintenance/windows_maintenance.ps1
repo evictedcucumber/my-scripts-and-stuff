@@ -1,215 +1,110 @@
 <#
 .SYNOPSIS
-    Runs a batch of Windows maintenance and health tasks in one pass: Windows
-    Update, winget upgrades (user + system passes), DISM/SFC system file repair,
-    Disk Cleanup, WSL disk compaction, a disk / event-log health check, per-volume
-    optimization (defrag / retrim), Microsoft Defender quick + full scans and
-    Windows Update driver updates. Takes no options: it asks for confirmation
-    once, up front (some of it is destructive or disruptive), then runs
-    unattended.
+    Runs Windows maintenance in one pass: Windows Update, driver updates, winget
+    upgrades, DISM/SFC repair, Disk Cleanup, WSL disk compaction, a disk health
+    check, defrag/retrim and a Microsoft Defender scan.
 
 .DESCRIPTION
-    Runs the steps below in stages (see "Run order" below). Each step is
-    independent - a failure is caught, logged, and the run continues - and an
-    OK / WARN / FAIL / SKIP summary with each step's duration is printed at the
-    end. WARN means a step finished but found
-    something worth a look (a health finding, a guard that held work back); it
-    does not fail the run. The script exits non-zero if any step failed. It
-    never reboots.
+    Takes no options. It prints what it is about to do, asks for confirmation
+    once, then runs unattended. Declining, or running without an interactive
+    console, exits with code 1 and changes nothing.
 
-    Each step runs in its own console window: the orchestrator re-invokes this
-    script with -RunStep <name> per step, polls for it, and reads a small JSON
-    result back from a run directory under
-    %LOCALAPPDATA%\windows_maintenance\runs (printed at the start and end of the
-    run; not under %TEMP%, where a later run's Disk Cleanup would empty it). The
-    newest 10 run directories are kept and older ones deleted at startup. That keeps each step's noisy output - winget's table redraws, the
-    DISM progress bar, Optimize-Volume -Verbose - in a separate window and a
-    per-step output.log, leaving the orchestrator window a clean progress list.
-    A step window closes a few seconds after its step finishes, pass or fail
-    (the outcome is in the summary and the step's output.log); nothing ever
-    waits for a keypress.
+    Destructive: Disk Cleanup empties the Recycle Bin and deletes temp files;
+    component store cleanup drops superseded component versions; Defender
+    quarantines or removes active threats. Disruptive: "wsl --shutdown" ends
+    every running WSL session; winget may close running apps.
 
-    Before anything runs the script prints what it is about to do - calling out
-    the destructive actions (Disk Cleanup empties the Recycle Bin and deletes
-    temp files; component store cleanup drops superseded component versions;
-    Defender quarantines or removes active threats) and the disruptive ones
-    (wsl --shutdown ends every running WSL session and anything that depends on
-    it; winget may close running apps) - and asks for confirmation. Declining
-    (or running without an interactive console) exits with code 1 without
-    changing anything. This is the only question the script asks. After
-    confirmation it runs preflight checks (warns about an already-pending
-    reboot and nearly-full volumes) and creates a System Restore point before
-    making changes (Windows may decline if System Protection is off or a point
-    was already created in the last 24 hours).
+    If it is not running as Administrator it relaunches itself elevated after
+    the confirmation (one UAC prompt; declining exits non-zero). Each step runs
+    in its own console window, which closes a few seconds after the step ends,
+    so the main window shows a clean progress list. After confirmation it warns
+    about a pending reboot and nearly-full volumes, then creates a System
+    Restore point (Windows may decline it if a point was made in the last 24
+    hours).
 
-    The script does not require elevation to start. If it is launched without
-    Administrator it relaunches itself elevated in a new console (one UAC
-    prompt, asked after the confirmation above), runs there, and exits with
-    that run's exit code; the summary is written to summary.txt in the run
-    directory and echoed by the original window when the elevated run ends.
-    Declining UAC exits non-zero. The winget user pass never runs elevated.
+    Each step is independent: a failure is logged and the run continues. At the
+    end an OK / WARN / FAIL / SKIP summary with durations is printed; WARN means
+    the step finished but found something worth a look. The exit code is
+    non-zero if any step failed. It never reboots: when the summary reports a
+    pending reboot, restart the machine yourself.
 
-    Run order. Steps are numbered below by what they do; they run in these
-    stages, each one starting when the previous one has fully finished:
+    Logs: each run writes a folder with every step's output.log and summary.txt
+    under %LOCALAPPDATA%\windows_maintenance\runs (the path is printed at the
+    start and end). The newest 10 runs are kept.
 
+    Stages (each starts when the previous one has finished):
       a. One at a time: Windows Update, driver updates, winget (user), winget
          (system), health check.
-      b. Two lanes at once: "system file integrity, Disk Cleanup, WSL
-         compaction" (one after another) alongside the HDD defrag. They do their
-         heavy work on different disks and take no shared lock, as long as the
-         WSL disk images are not on a hard disk (if they are, this still works
-         but compaction and defrag slow each other down).
-      c. Optimize the remaining volumes (SSD retrim), after the cleanup and
-         compaction that free space on them.
-      d. Microsoft Defender, on its own: a full scan also reads the hard disk
-         and could hold a WSL disk image open.
+      b. In parallel: integrity check, Disk Cleanup and WSL compaction (in that
+         order), alongside the HDD defrag.
+      c. Retrim of the remaining (SSD) volumes.
+      d. Microsoft Defender, alone.
 
-      1. Windows Update
-         Scans, downloads, and installs all applicable software updates via the
-         PSWindowsUpdate module, including Office and other Microsoft products
-         (the Microsoft Update service is registered on first use - the same
-         switch as "Receive updates for other Microsoft products" in Settings;
-         if that fails the step carries on with Windows Update only). Drivers
-         are excluded (-UpdateType Software) - they come from step 2.
-         If the module is not installed it is pulled
-         from the PowerShell Gallery on first run (Install-Module, CurrentUser
-         scope; the NuGet package provider is bootstrapped first if needed).
-         Automatic reboots are suppressed (-IgnoreReboot); a resulting pending
-         reboot is reported in the summary but not acted on.
+    Steps:
+      Windows Update - installs software updates, including Office and other
+        Microsoft products (registers the Microsoft Update service on first
+        use). Drivers are left to the next step. Reboots are suppressed and
+        reported.
 
-      2. Driver updates
-         Installs driver updates offered through Windows Update
-         (Get-WindowsUpdate -UpdateType Driver, same PSWindowsUpdate module as
-         step 1). This is the "verified drivers only" path: every driver on
-         Windows Update is WHQL-certified and submitted by the hardware vendor
-         through Microsoft's Hardware Dev Center - unlike Driver Booster and
-         similar tools, which pull from their own unvetted repositories. Off by
-         default because driver updates carry more regression risk than
-         software updates; reboots are suppressed and reported like step 1.
+      Driver updates - installs the drivers offered through Windows Update
+        (vendor-submitted, WHQL-certified; not third-party driver repositories).
+        Reboots are suppressed and reported.
 
-      3. winget upgrade --all --include-unknown  (two passes)
-         A user pass runs first in its own de-elevated window (--scope user);
-         if this script is already elevated (e.g. "sudo pwsh -File ...") that
-         window is launched with a basic-user token via "runas /trustlevel".
-         A system pass then runs elevated with no scope filter, covering
-         machine-scope packages and anything the user pass missed. The system
-         pass is an admin-only step, so it follows the same self-elevation
-         (UAC) rules as the others.
-         Run non-interactively with --accept-source-agreements,
-         --accept-package-agreements and --disable-interactivity. winget's
-         "no applicable upgrades" result (0x8A15002B) is treated as success.
-         winget attempts every package; if some fail (installer reported a
-         failure) the pass is recorded as WARN with the number of failed
-         packages. In the user pass, a machine-wide package that fails for
-         lack of Administrator is not counted; the system pass upgrades it.
-         Any other non-zero exit fails that pass.
+      winget - "winget upgrade --all --include-unknown", non-interactively: a
+        user pass without elevation, then an elevated system pass for
+        machine-wide packages. If some packages fail, the pass is WARN with the
+        number of failures. Upgrading Microsoft.WSL runs "wsl --shutdown".
+        To skip packages, copy winget_ignore.sample.txt to winget_ignore.txt
+        next to this script and list one winget package Id per line (the Id
+        column of "winget list"; "#" comments allowed). Listed packages are
+        pinned for the run and unpinned afterwards; existing pins are kept.
 
-         Packages listed in winget_ignore.txt, next to this script (see
-         winget_ignore.sample.txt), are pinned ("winget pin add") for the
-         pass, so the upgrade skips them; pins the pass added are removed
-         afterwards, existing pins are left alone. The file is optional; if
-         it is absent, nothing is skipped on its account.
+      System file integrity - "DISM /Online /Cleanup-Image /RestoreHealth", then
+        "sfc /scannow". Unrepairable corruption fails the step; a repair is
+        reported. Repairing from an ISO is left to you.
 
-         WSL and winget: upgrading the WSL package (Microsoft.WSL) runs
-         "wsl --shutdown". The
-         up-front confirmation covers a WSL shutdown, so the package is
-         upgraded normally.
+      Disk Cleanup - runs Disk Cleanup on every fixed drive (not just C:),
+        skipping Downloads, Previous Installations (Windows.old), Device Driver
+        Packages and Windows ESD installation files, then trims the WinSxS
+        component store. Reports the space freed per drive. If the integrity
+        step failed, the component store cleanup is skipped (WARN).
 
-      4. System file integrity (DISM + SFC)
-         "DISM /Online /Cleanup-Image /RestoreHealth" (scans the component
-         store and repairs it only if it is damaged), then "sfc /scannow". The
-         sfc outcome is read from the [SR] entries in CBS.log rather than its
-         localised console text. Unrepairable corruption or a failed
-         RestoreHealth fails the step (sfc passing does not clear the component
-         store), and a DISM failure saves the end of dism.log as dism_tail.log
-         in the step's folder; a repaired one is reported. Repairing from an ISO
-         is left to you, because the source must match the exact build and
-         edition. Runs before Disk Cleanup because the repair
-         needs the component store intact.
+      WSL disk compaction - WSL 2 disks never shrink on their own. Runs "fstrim"
+        in each distro, "wsl --shutdown", then "Optimize-VHD -Mode Full" on each
+        distro's .vhdx and reports the space reclaimed. WSL is left stopped.
+        Disks are skipped (SKIP/WARN, never FAIL) when the Hyper-V module or
+        service is missing, the host disk is unhealthy or short of free space,
+        or the image is attached or locked; WSL is only shut down when
+        compaction can go ahead. A power loss mid-compaction can corrupt a
+        distro disk: keep backups ("wsl --export"). Distros are read from the
+        current user, so elevate with the same account.
 
-      5. Disk Cleanup (all fixed drives) + component store
-         Enables every Disk Cleanup handler except a few that are unsafe to
-         automate - "Downloads Folder", "Previous Installations" (Windows.old,
-         the rollback), "Device Driver Packages" (driver rollback) and "Windows
-         ESD installation files" (local Reset this PC) - by writing
-         StateFlags<profile> under ...\Explorer\VolumeCaches, runs
-         "cleanmgr /sagerun:<profile>" and waits for it to finish, then runs
-         "DISM /Online /Cleanup-Image /StartComponentCleanup" to trim the
-         WinSxS component store. cleanmgr operates on every fixed drive, not
-         just C:, and this empties the Recycle Bin. Reports the free-space
-         change per drive. If the integrity step failed or left no result, the
-         component store is not known to be healthy, so the DISM pass and the
-         "Update Cleanup" handler are skipped and the step reports WARN.
+      Health check (report only) - physical disk health, SSD wear, temperature
+        and error counters, an online filesystem scan per volume (never
+        repairs), low free space, the last 7 days of disk / NTFS / WHEA errors,
+        unexpected shutdowns and bugchecks, boot times and startup entries. An
+        unhealthy disk or volume fails the step; softer findings are WARN.
 
-      6. WSL disk compaction  (Hyper-V Optimize-VHD)
-         WSL 2 distro disks (ext4.vhdx) grow but never shrink on their own.
-         This step runs "fstrim" inside each distro (so freed blocks are marked
-         reclaimable), runs "wsl --shutdown" (approved in the up-front
-         confirmation), then compacts each distro's .vhdx with
-         "Optimize-VHD -Mode Full" and reports the space reclaimed. WSL is
-         left stopped; it restarts on next use. Runs before the SSD retrim so
-         the freed space is retrimmed. Guards - a
-         distro's disk is skipped (SKIP/WARN, never FAIL) when:
-           - Optimize-VHD (Hyper-V PowerShell module) or the Hyper-V Virtual
-             Machine Management service is missing/stopped - nothing runs and
-             WSL is not shut down;
-           - the host volume's disk reports anything but Healthy;
-           - the host volume has less than max(1 GB, 10% of the disk image)
-             free;
-           - the disk image is not on a local drive letter, is attached, or is
-             still locked after the shutdown (e.g. Docker Desktop restarted its
-             backend);
-           - WSL has not fully stopped within 60 seconds.
-         Docker Desktop's own distros (docker-desktop*) are compacted but not
-         fstrim'ed. A power loss or crash mid-compaction can corrupt a distro
-         disk - keep backups ("wsl --export"). Distros are read from the
-         current user's registry (HKCU), so this needs the same account
-         elevated, not a different admin account.
+      Optimize volumes - Optimize-Volume on every fixed NTFS/ReFS volume with a
+        drive letter, as the built-in "Optimize Drives" task does: defrag on
+        HDDs, retrim on SSDs. A volume whose disk is not Healthy is skipped
+        (WARN).
 
-      7. Health check  (report only)
-         Physical disk health and SSD wear/temperature/error counters
-         (Get-PhysicalDisk, Get-StorageReliabilityCounter), an online
-         filesystem scan per volume (Repair-Volume -Scan - report only, never
-         repairs), low free space, the last 7 days of disk / NTFS / volume /
-         WHEA hardware errors, unexpected shutdowns (Kernel-Power 41) and
-         bugchecks from the System event log, recent boot times, and the list
-         of startup entries. A disk or volume that is unhealthy fails the step;
-         softer findings (nearly full, wear, temperature, recent hardware error
-         events, unexpected shutdowns) make it WARN.
-
-      8. Optimize / defrag all volumes  (two steps: HDD defrag, then the rest)
-         Runs Optimize-Volume on every fixed NTFS/ReFS volume that has a drive
-         letter. No operation switch is passed, so Windows performs the
-         media-appropriate optimization per volume - full defragmentation on
-         HDDs, retrim on SSDs, slab consolidation on thin-provisioned storage -
-         the same as the built-in "Optimize Drives" task and "defrag /O". Hard
-         disk volumes run in stage b; everything else, including a volume whose
-         media type cannot be determined, runs in stage c. A volume whose disk
-         reports anything but Healthy is skipped (WARN).
-
-      9. Microsoft Defender update + scan
-         Update-MpSignature, then a quick scan and a full scan (can take hours),
-         each with a progress bar estimated from the last scan of its type
-         (Defender reports no live progress). Threats still active after the
-         quick scan are reported, and Remove-MpThreat has Defender act on all
-         of them (quarantine or removal; it does not let the caller choose)
-         before the full scan. The full scan runs even if the quick scan or
-         that cleanup fails. Then reports signature age, real-time protection
-         and any threats found (an active threat or failed scan fails the
-         step; a handled threat is a WARN). Skipped when Defender is not the
-         active antivirus (a third-party product has put it in passive mode).
+      Microsoft Defender - updates signatures, runs a quick scan, has Defender
+        quarantine or remove any active threats, then runs a full scan (can take
+        hours). An active threat or failed scan fails the step; a threat
+        Defender handled is WARN. Skipped when another antivirus has put
+        Defender in passive mode.
 
 .PARAMETER Relaunched
-    Internal. Set by the script on its own elevated relaunch (after the
-    confirmation was already given). Not meant to be passed by hand.
+    Internal. Set on the script's own elevated relaunch. Do not pass by hand.
 
 .PARAMETER RunStep
-    Internal. Names the single step to run in this process (the orchestrator
-    sets this when launching a step's console window). Not meant to be passed
-    by hand.
+    Internal. Names the single step to run in this process (set when launching
+    a step's console window). Do not pass by hand.
 
 .PARAMETER RunDir
-    Internal. The run directory a -RunStep child reads/writes (result JSON
+    Internal. The run directory a -RunStep child reads and writes (result JSON
     and output.log). Set by the orchestrator.
 
 .EXAMPLE
@@ -219,42 +114,21 @@
     (prompting for UAC elevation if not already an administrator).
 
 .NOTES
-    Requirements: Windows 10 / 11 (or matching Server), PowerShell 5.1+. No
-    #Requires -RunAsAdministrator: the script self-elevates when a step needs
-    it (see .DESCRIPTION). Per step:
-      - Windows Update (needs Administrator): internet access; PSWindowsUpdate
-        (auto-installed from PSGallery via Install-Module if absent - this also
-        registers the NuGet provider and may prompt once to trust PSGallery on
-        a locked-down host).
-      - Driver updates (needs Administrator): same requirements
-        as Windows Update (internet, PSWindowsUpdate).
-      - winget: App Installer / winget (in-box on Windows 11 and current
-        Windows 10). The system pass needs Administrator; the user pass is
-        de-elevated (runas.exe /trustlevel when the script is elevated). The WSL
-        hold-back (only with -SkipWslCompact) also calls wsl.exe (with
-        WSL_UTF8=1) to see if a distro is running. Optional winget_ignore.txt
-        next to the script (see winget_ignore.sample.txt) skips listed
-        package Ids by pinning them for the run.
-      - System file integrity (needs Administrator): DISM and sfc (in-box);
-        RestoreHealth may download repair files from Windows Update.
-      - Disk Cleanup (needs Administrator): cleanmgr.exe (an optional Feature on
-        Server SKUs) and DISM - the step carries on if cleanmgr is missing.
-      - WSL compaction (needs Administrator): wsl.exe, and the Hyper-V
-        PowerShell module (Optimize-VHD, Get-VHD - the
-        Microsoft-Hyper-V-Management-PowerShell feature) with the Hyper-V
-        Virtual Machine Management service (vmms) running. Without them the
-        step is skipped and WSL is left alone.
-      - Health check (needs Administrator): the Storage module (in-box) and the
-        System / Diagnostics-Performance event logs.
-      - Optimize-Volume (needs Administrator): the Storage module (in-box).
-      - Defender (needs Administrator): the Defender module (in-box) with
-        Defender as the active antivirus.
+    Requirements:
+      - Windows 10 / 11 (or matching Server) and PowerShell 5.1+. No
+        #Requires -RunAsAdministrator: the script self-elevates.
+      - Internet access for Windows Update, driver updates and winget.
+      - PSWindowsUpdate, installed from the PowerShell Gallery (CurrentUser) if
+        absent; this may prompt once to trust PSGallery on a locked-down host.
+      - winget (App Installer).
+      - WSL compaction: the Hyper-V PowerShell module
+        (Microsoft-Hyper-V-Management-PowerShell) and the Hyper-V Virtual
+        Machine Management service (vmms) running; otherwise the step is
+        skipped and WSL is left alone.
       - Restore point: System Protection enabled on the system drive.
+      - Disk Cleanup: cleanmgr.exe (an optional feature on Server).
 
     Written for desktops: there are no battery / AC-power checks.
-
-    This script never reboots. After a Windows Update or driver-update run that
-    reports a pending reboot, restart the machine yourself to finish it.
 #>
 
 #Requires -Version 5.1
@@ -272,31 +146,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# ---------------------------------------------------------------------------
-# How this runs
-#
-# The orchestrator (a normal invocation) does no maintenance work itself: for
-# each step it launches a fresh console window that re-invokes this same script
-# with -RunStep <name>, polls for it, and reads back a small JSON result file
-# from -RunDir. A stage's lanes run at the same time, the steps within a lane
-# one after another, and a stage starts once the previous one has finished. So
-# each step's noisy output (winget's redraws, DISM's progress
-# bar, Optimize-Volume -Verbose) lands in its own window and log, leaving the
-# orchestrator window a clean one-line-per-step progress list plus a summary.
-#
-# A step function streams its own progress with Write-Output and reports its
-# one-line result by assigning $script:StepDetail (and, to down-grade itself
-# from the default OK, $script:StepStatus = 'WARN' | 'SKIP' | 'FAIL' - throwing
-# also means FAIL); $script:RebootRequired flags a pending reboot. In -RunStep
-# mode all of them are serialised to the result file.
-#
-# Outcomes are collected, never aborting the run on one failure (mirrors the
-# bash FAILED=() convention), and summarised at the end.
-#
-# Adding a step: add its name to the -RunStep ValidateSet and to
-# $script:StepTitles, add a case to the switch in Invoke-MaintenanceStep, and
-# add it to $plannedStages in the Run section.
-# ---------------------------------------------------------------------------
+# How this runs: the orchestrator launches a fresh console per step that re-invokes
+# this script with -RunStep <name> and reads its result JSON from -RunDir. A step streams
+# progress with Write-Output and reports via $script:StepDetail; $script:StepStatus =
+# 'WARN' | 'SKIP' | 'FAIL' down-grades it from OK (throwing also means FAIL);
+# $script:RebootRequired flags a pending reboot. Adding a step: add it to the -RunStep
+# ValidateSet, $script:StepTitles, the switch in Invoke-MaintenanceStep and $plannedStages.
 
 $script:Results = [System.Collections.Generic.List[psobject]]::new()
 $script:RebootRequired = $false
@@ -324,16 +179,13 @@ if ([string]::IsNullOrEmpty($script:HostExe)) {
 }
 
 function Test-Administrator {
-    # True when this process is elevated (has a full Administrator token).
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 function Format-ProcessArgument {
-    # Start-Process -ArgumentList joins tokens with spaces without quoting, so
-    # wrap anything containing whitespace (e.g. a script path under a profile
-    # with a space) ourselves.
+    # Start-Process joins -ArgumentList tokens unquoted, so quote values with whitespace.
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Value
     )
@@ -345,10 +197,8 @@ function Format-ProcessArgument {
 }
 
 function Invoke-UnelevatedStepWindow {
-    # Launch a step in a new console with a de-elevated (basic user) token while
-    # this process is elevated (e.g. run via sudo). "runas /trustlevel" returns as
-    # soon as it has spawned the process, so wait via the step's pid.txt and
-    # result.json instead of the process handle.
+    # runas /trustlevel returns once the process is spawned, so wait on the step's
+    # pid.txt and result.json instead of the process handle.
     param(
         [Parameter(Mandatory)] [string[]] $ChildArgs,
         [Parameter(Mandatory)] [string] $StepDir
@@ -445,7 +295,6 @@ function Open-StepWindow {
 
 function Complete-StepWindow {
     # Orchestrator side: fold the result a finished step wrote to
-    # $RunDir\<Step>\result.json into $script:Results.
     param(
         [Parameter(Mandatory)] $Run
     )
@@ -495,8 +344,6 @@ function Complete-StepWindow {
 }
 
 function Invoke-StepStage {
-    # Orchestrator side: run one stage. Its lanes run at the same time, the steps
-    # within a lane one after another; returns once every lane has finished.
     param(
         [Parameter(Mandatory)] [hashtable[]] $Lanes
     )
@@ -536,10 +383,8 @@ function Invoke-StepStage {
 }
 
 function Disable-ConsoleQuickEdit {
-    # A stray click in a console window with QuickEdit on starts a text
-    # selection, which freezes the running program's output until Enter/Esc is
-    # pressed - so a step (DISM especially) looks hung. Turn QuickEdit off for
-    # this step's window; failures are non-fatal.
+    # A stray click in a QuickEdit console freezes its output until Enter/Esc, so a step
+    # looks hung; turn QuickEdit off for this window (non-fatal).
     try {
         if (-not ('MaintenanceConsole' -as [type])) {
             Add-Type -Namespace '' -Name 'MaintenanceConsole' -MemberDefinition @'
@@ -551,7 +396,7 @@ function Disable-ConsoleQuickEdit {
         $handle = [MaintenanceConsole]::GetStdHandle(-10)   # STD_INPUT_HANDLE
         $mode = [uint32]0
         if ([MaintenanceConsole]::GetConsoleMode($handle, [ref]$mode)) {
-            # Clear ENABLE_QUICK_EDIT_MODE (0x40); set ENABLE_EXTENDED_FLAGS (0x80) so it takes effect.
+            # Clear ENABLE_QUICK_EDIT_MODE (0x40); ENABLE_EXTENDED_FLAGS (0x80) makes it apply.
             [void][MaintenanceConsole]::SetConsoleMode($handle, ($mode -band (-bnot [uint32]0x40)) -bor 0x80)
         }
     }
@@ -561,8 +406,6 @@ function Disable-ConsoleQuickEdit {
 }
 
 function Invoke-MaintenanceStep {
-    # Child side: run exactly one step in this process, capture its console to a
-    # transcript, write result.json for the orchestrator, and exit.
     param(
         [Parameter(Mandatory)] [ValidateScript({ $script:StepTitles.ContainsKey($_) })] [string] $Step,
         [Parameter(Mandatory)] [string] $RunDir
@@ -614,9 +457,6 @@ function Invoke-MaintenanceStep {
             'OptimizeOther' { Invoke-VolumeOptimization -Media Other }
             'Defender' { Invoke-DefenderMaintenance }
         }
-        # A step may down-grade itself to WARN / SKIP / FAIL (e.g. winget
-        # holding back a WSL upgrade while WSL is running, or the health check
-        # finding an unhealthy disk).
         $status = $script:StepStatus
         $detail = $script:StepDetail
     }
@@ -669,8 +509,6 @@ function Invoke-MaintenanceStep {
 }
 
 function Invoke-RunRetention {
-    # Deletes all but the newest $Keep run directories under $Root. Only touches
-    # folders named like a run's timestamp; a failure is a warning, not fatal.
     param(
         [Parameter(Mandatory)] [string] $Root,
         [Parameter(Mandatory)] [int] $Keep
@@ -692,8 +530,6 @@ function Invoke-RunRetention {
 }
 
 function Test-PendingReboot {
-    # True when Windows has a reboot pending. Asks PSWindowsUpdate first, then
-    # falls back to the well-known registry markers if it is not loaded.
     try {
         return [bool](Get-WURebootStatus -Silent -ErrorAction Stop)
     }
@@ -710,13 +546,8 @@ function Test-PendingReboot {
     }
 }
 
-# ---------------------------------------------------------------------------
-# Shared helpers
-# ---------------------------------------------------------------------------
-
 function Get-PropertyValue {
-    # StrictMode-safe optional property read: $null when the object lacks the
-    # property (Defender / storage counters vary by Windows build and hardware).
+    # StrictMode-safe: $null when the object lacks the property.
     param(
         [Parameter(Mandatory)] [AllowNull()] $InputObject,
         [Parameter(Mandatory)] [string] $Name
@@ -733,7 +564,6 @@ function Get-PropertyValue {
 }
 
 function Format-ByteSize {
-    # Human-readable size ("1.5 GB", "-320 MB"); keeps the sign.
     param(
         [Parameter(Mandatory)] [double] $Bytes
     )
@@ -750,8 +580,6 @@ function Format-ByteSize {
 }
 
 function Format-WrappedLine {
-    # Word-wrap Text to Width columns with a hanging indent, for the plan
-    # printed before the confirmation prompt.
     param(
         [Parameter(Mandatory)] [string] $Text,
         [int] $Width = 76,
@@ -783,7 +611,6 @@ function Format-WrappedLine {
 }
 
 function Get-FixedVolumeSpace {
-    # Free / total bytes per fixed volume with a drive letter, keyed by letter.
     $space = @{}
     try {
         $volumes = @(
@@ -804,10 +631,7 @@ function Get-FixedVolumeSpace {
 }
 
 function Get-VolumeDiskHealth {
-    # HealthStatus of the disk behind a drive letter ('Healthy', 'Warning',
-    # 'Unhealthy'), or $null when it cannot be determined (Storage Spaces,
-    # exotic setups). Callers treat "unknown" as "go ahead" - the health check
-    # step reports the disks separately.
+    # $null when unknown (e.g. Storage Spaces); callers treat that as "go ahead".
     param(
         [Parameter(Mandatory)] [string] $DriveLetter
     )
@@ -827,8 +651,6 @@ function Get-VolumeDiskHealth {
 }
 
 function Get-VolumeMediaType {
-    # MediaType of the physical disk behind a drive letter ('HDD', 'SSD', ...),
-    # or $null when it cannot be determined (Storage Spaces, exotic setups).
     param(
         [Parameter(Mandatory)] [string] $DriveLetter
     )
@@ -853,8 +675,6 @@ function Get-VolumeMediaType {
 }
 
 function Get-WslInventory {
-    # Registered WSL distributions for the current user, read from
-    # HKCU\...\Lxss: name, WSL version, and where its .vhdx lives (WSL 2).
     $root = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
     if (-not (Test-Path -LiteralPath $root)) {
         return @()
@@ -885,8 +705,7 @@ function Get-WslInventory {
 }
 
 function Test-FileLocked {
-    # True if the file cannot be opened exclusively - something has it open, or
-    # we cannot tell; both are treated the same (fail closed).
+    # Fail closed: a file that cannot be opened exclusively counts as locked.
     param(
         [Parameter(Mandatory)] [string] $Path
     )
@@ -911,13 +730,8 @@ function Test-FileLocked {
     }
 }
 
-# ---------------------------------------------------------------------------
-# Up-front consent + preflight
-# ---------------------------------------------------------------------------
-
 function Get-MaintenancePlan {
-    # What this run is about to do, grouped by how much it can hurt. Reports
-    # everything the script does (it has no options).
+    # What this run is about to do, grouped by how much it can hurt.
     $destructive = [System.Collections.Generic.List[string]]::new()
     $disruptive = [System.Collections.Generic.List[string]]::new()
     $other = [System.Collections.Generic.List[string]]::new()
@@ -1053,11 +867,8 @@ function Invoke-Preflight {
 }
 
 function Invoke-RestorePoint {
-    # Best-effort safety net before updates / repairs / cleanup. Uses the
-    # SystemRestore WMI class (works from Windows PowerShell and pwsh alike,
-    # unlike Checkpoint-Computer). Windows silently declines when System
-    # Protection is off or a point was made in the last 24 hours, so verify by
-    # looking for it afterwards instead of trusting the return value.
+    # Best-effort safety net via the SystemRestore WMI class (works in pwsh, unlike
+    # Checkpoint-Computer). Windows silently declines in some cases, so look for the point afterwards.
     $description = 'windows_maintenance {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm')
     try {
         Invoke-CimMethod -Namespace 'root/default' -ClassName 'SystemRestore' -MethodName 'CreateRestorePoint' `
@@ -1079,10 +890,6 @@ function Invoke-RestorePoint {
         Write-Warning 'No new restore point was created (System Protection is off for the system drive, or Windows already made one in the last 24 hours). Continuing without a fresh one.'
     }
 }
-
-# ---------------------------------------------------------------------------
-# Step 1: Windows Update (via PSWindowsUpdate)
-# ---------------------------------------------------------------------------
 
 function Initialize-PSWindowsUpdate {
     # Loads the PSWindowsUpdate module, installing it from the PowerShell
@@ -1114,13 +921,9 @@ function Initialize-PSWindowsUpdate {
 }
 
 function Initialize-MicrosoftUpdateService {
-    # Makes sure the Microsoft Update service (Office and other Microsoft
-    # products; the "Receive updates for other Microsoft products" setting) is
-    # registered, so Get-WindowsUpdate -MicrosoftUpdate can search it. Returns
-    # $true when it is usable; on failure warns and returns $false so the step
-    # carries on with plain Windows Update. Progress goes to the information
-    # stream: anything written with Write-Output here would become part of the
-    # return value and make the caller's "if" always true.
+    # Registers the Microsoft Update service so -MicrosoftUpdate can search it; warns and
+    # returns $false on failure. Progress goes to the information stream: Write-Output would
+    # become part of the return value.
     $microsoftUpdateId = '7971f918-a847-4430-9279-4a52d1efe18d'
     try {
         $registered = @(
@@ -1144,10 +947,7 @@ function Invoke-WindowsUpdate {
     # the Microsoft Update service is usable. Drivers are left to the driver-update step.
     Initialize-PSWindowsUpdate
 
-    # -Install runs scan + download + install in one call; -AcceptAll answers
-    # the per-update prompt; -IgnoreReboot suppresses the automatic restart.
-    # -UpdateType Software keeps drivers out of this pass - the separate driver
-    # step installs them. -MicrosoftUpdate adds Office and other Microsoft products.
+    # -UpdateType Software keeps drivers out; the driver step installs them.
     $updateArgs = @{
         UpdateType   = 'Software'
         AcceptAll    = $true
@@ -1181,17 +981,9 @@ function Invoke-WindowsUpdate {
     $script:StepDetail = "$($applied.Count) update(s) applied"
 }
 
-# ---------------------------------------------------------------------------
-# Step 2: Driver updates
-# ---------------------------------------------------------------------------
-
 function Invoke-DriverUpdate {
-    # "Verified drivers only": drivers offered through Windows Update are
-    # WHQL-certified and submitted by the hardware vendor via Microsoft's
-    # Hardware Dev Center. Nothing here touches a third-party driver repository.
     Initialize-PSWindowsUpdate
 
-    # -UpdateType Driver restricts the WUA search to Type='Driver'.
     $applied = @(
         Get-WindowsUpdate -UpdateType Driver -AcceptAll -Install -IgnoreReboot `
             -Confirm:$false -Verbose -ErrorAction Stop
@@ -1215,10 +1007,6 @@ function Invoke-DriverUpdate {
     }
     $script:StepDetail = "$($applied.Count) driver update(s) applied"
 }
-
-# ---------------------------------------------------------------------------
-# Step 3: winget upgrade --all --include-unknown
-# ---------------------------------------------------------------------------
 
 function Resolve-Winget {
     # Full path of winget.exe, from PATH or the App Installer package folder;
@@ -1294,9 +1082,7 @@ function Test-WslRunning {
 }
 
 function Add-WingetPin {
-    # Pins a package so "upgrade --all" skips it (winget has no --exclude).
-    # True only when this call created the pin; an existing pin or a package
-    # that is not installed gives $false.
+    # Pins a package so "upgrade --all" skips it (winget has no --exclude); true only if this call created the pin.
     param(
         [Parameter(Mandatory)] [string] $Winget,
         [Parameter(Mandatory)] [string] $Id
@@ -1310,9 +1096,7 @@ function Add-WingetPin {
 }
 
 function Get-WingetIgnoreList {
-    # Reads winget_ignore.txt next to this script: one winget package Id per
-    # line (the "Id" column from `winget list`/`winget upgrade`), "#" comments
-    # and blank lines ignored. Optional - see winget_ignore.sample.txt.
+    # One winget package Id per line of winget_ignore.txt next to this script; "#" comments and blanks ignored.
     param(
         [Parameter(Mandatory)] [string] $Path
     )
@@ -1335,9 +1119,7 @@ function Get-WingetIgnoreList {
 }
 
 function Invoke-WingetUpgrade {
-    # User: runs de-elevated, limited to user-scope packages. System: runs
-    # elevated, no scope filter, so it also picks up machine-scope packages and
-    # anything the user pass could not upgrade.
+    # User pass: de-elevated, user scope. System pass: elevated, no scope filter.
     param(
         [Parameter(Mandatory)] [ValidateSet('User', 'System')] [string] $Scope
     )
@@ -1419,13 +1201,10 @@ function Invoke-WingetUpgrade {
         throw "winget upgraded nothing: a package needs an install location (named above). Add its Id to $ignoreFile."
     }
 
-    # winget attempts every package before exiting non-zero, so a failure is
-    # per-package, not the pass as a whole: count the packages whose installer
-    # reported failure and record the step as WARN rather than aborting it.
+    # winget attempts every package, so count per-package installer failures and record WARN.
     $failures = @($wingetOutput | Where-Object { "$_" -match 'installer failed with exit code' })
-    # The user pass also sees machine-wide installs it cannot upgrade: access
-    # denied (0x80070005, logged as 2147942405) or 0x80073D28 (needs admin).
-    # The system pass upgrades those, so they are not failures here.
+    # The user pass cannot upgrade machine-wide installs (0x80070005 / 2147942405, 0x80073D28);
+    # the system pass does, so they are not failures here.
     $needsAdmin = @()
     if ($Scope -eq 'User') {
         $needsAdmin = @($failures | Where-Object { "$_" -match 'exit code:\s*(2147942405|0x80070005|0x80073d28)\b' })
@@ -1446,15 +1225,9 @@ function Invoke-WingetUpgrade {
     throw "winget exited $code ($hex)."
 }
 
-# ---------------------------------------------------------------------------
-# Step 4: System file integrity (DISM RestoreHealth + SFC)
-# ---------------------------------------------------------------------------
-
 function Get-SfcOutcome {
-    # What "sfc /scannow" concluded, read from the [SR] entries it wrote to
-    # CBS.log since $Since - unlike its console text, that does not depend on
-    # the Windows display language. Returns Clean, Repaired, Unrepairable or
-    # Unknown; "could not tell" is never reported as Clean.
+    # What sfc concluded, from the [SR] entries in CBS.log since $Since (locale-independent):
+    # Clean, Repaired, Unrepairable or Unknown; "could not tell" is never reported as Clean.
     param(
         [Parameter(Mandatory)] [datetime] $Since
     )
@@ -1512,8 +1285,7 @@ function Get-SfcOutcome {
 }
 
 function Save-DismLogTail {
-    # Best-effort copy of the end of dism.log into the step's folder, while it
-    # still ends with this failure. True when the copy was written.
+    # Best-effort copy of the end of dism.log into the step's folder; true if written.
     param(
         [Parameter(Mandatory)] [string] $StepDir
     )
@@ -1586,13 +1358,8 @@ function Invoke-IntegrityRepair {
     $script:StepDetail = $notes -join '; '
 }
 
-# ---------------------------------------------------------------------------
-# Step 5: Disk Cleanup (all fixed drives) + WinSxS component store
-# ---------------------------------------------------------------------------
-
 function Test-ComponentStoreVerified {
-    # True when this run's integrity step finished without failing. A failed
-    # step, or no readable result, means the store is not known to be healthy.
+    # False when the integrity step failed or left no result (store not known healthy).
     param(
         [Parameter(Mandatory)] [string] $RunDir
     )
@@ -1609,9 +1376,7 @@ function Test-ComponentStoreVerified {
 }
 
 function Invoke-DiskCleanup {
-    # Runs Disk Cleanup (cleanmgr /sagerun) on every fixed drive with all but
-    # the unsafe handlers enabled, then trims the WinSxS store with DISM. Old
-    # component versions are only removed once the store is known to be healthy.
+    # cleanmgr /sagerun with the unsafe handlers disabled, then DISM WinSxS cleanup, only when the store is healthy.
     param(
         [Parameter(Mandatory)] [int] $SagerunProfile,
         [Parameter(Mandatory)] [string] $RunDir
@@ -1626,12 +1391,8 @@ function Invoke-DiskCleanup {
         Write-Warning 'cleanmgr.exe not present (optional Feature on Server SKUs); skipping the /sagerun pass.'
     }
     else {
-        # Handlers that stay disabled while the rest are enabled - the Disk
-        # Cleanup UI leaves all of these unchecked too, and each one removes
-        # something you may want to keep. Regexes against the handler's key
-        # name (matched loosely on purpose: a slightly different name on some
-        # Windows build should still be excluded, not silently enabled). Add
-        # other patterns here to keep more handlers disabled.
+        # Handlers left disabled, as in the Disk Cleanup UI; each removes something you may want to
+        # keep. Matched loosely on purpose: a differently named key on some build must still be excluded.
         $excluded = @(
             '^Downloads'              # DownloadsFolder: empties %USERPROFILE%\Downloads
             'Previous Installation'   # Windows.old - the OS rollback
@@ -1672,7 +1433,6 @@ function Invoke-DiskCleanup {
         $ran.Add("cleanmgr /sagerun:$SagerunProfile")
     }
 
-    # WinSxS component-store cleanup - where most of the reclaimable space is.
     if (-not $storeVerified) {
         Write-Warning 'The system file integrity step failed or left no result, so the component store is not known to be healthy: skipping DISM StartComponentCleanup and the Update Cleanup handler.'
         $script:StepStatus = 'WARN'
@@ -1684,8 +1444,7 @@ function Invoke-DiskCleanup {
         & $dism /Online /Cleanup-Image /StartComponentCleanup /NoRestart
         $dismCode = $LASTEXITCODE
         if ($dismCode -eq 3010) {
-            # 3010 = ERROR_SUCCESS_REBOOT_REQUIRED: the cleanup worked but wants a
-            # reboot to finish. Report it rather than failing the step.
+            # 3010 = reboot needed to finish; report it, don't fail.
             $script:RebootRequired = $true
             $ran.Add('DISM StartComponentCleanup (reboot required)')
         }
@@ -1697,8 +1456,6 @@ function Invoke-DiskCleanup {
         }
     }
 
-    # Free-space change per fixed drive (cleanmgr covers every drive, and the
-    # Recycle Bin on each). Other activity can move these numbers a little.
     $spaceAfter = Get-FixedVolumeSpace
     $changes = [System.Collections.Generic.List[string]]::new()
     foreach ($letter in ($spaceBefore.Keys | Sort-Object)) {
@@ -1717,14 +1474,9 @@ function Invoke-DiskCleanup {
     $script:StepDetail = ($ran -join ', ')
 }
 
-# ---------------------------------------------------------------------------
-# Step 6: WSL disk compaction (Hyper-V Optimize-VHD)
-# ---------------------------------------------------------------------------
-
 function Invoke-WslTrim {
-    # Best-effort "fstrim" inside one distro so blocks freed by deleted files
-    # are marked reclaimable before its disk is compacted. Starts the distro if
-    # it is not running. Bounded, so a wedged distro cannot hang the step.
+    # Best-effort fstrim in one distro (starts it if stopped) so freed blocks can be reclaimed;
+    # bounded so a wedged distro cannot hang the step.
     param(
         [Parameter(Mandatory)] [string] $Wsl,
         [Parameter(Mandatory)] [string] $Distro
@@ -1747,11 +1499,9 @@ function Invoke-WslTrim {
 }
 
 function Invoke-WslCompaction {
-    # Compacts each WSL 2 distro's .vhdx with Hyper-V's Optimize-VHD. Every
-    # guard below runs BEFORE "wsl --shutdown", so a machine that cannot
-    # compact never has WSL shut down for nothing.
-    # Guard: tooling. Optimize-VHD comes from the Hyper-V PowerShell module and
-    # talks to the Hyper-V Virtual Machine Management service.
+    # Compacts each WSL 2 distro's .vhdx with Optimize-VHD (Hyper-V module + vmms service).
+    # Every guard runs before "wsl --shutdown", so a machine that cannot compact never has WSL
+    # shut down for nothing.
     $wsl = Get-Command -Name wsl.exe -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     $skipReason = $null
@@ -1775,7 +1525,6 @@ function Invoke-WslCompaction {
         return
     }
 
-    # Guard: which distro disks are safe to compact.
     $targets = [System.Collections.Generic.List[psobject]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
     foreach ($distro in @(Get-WslInventory)) {
@@ -1820,7 +1569,6 @@ function Invoke-WslCompaction {
         return
     }
 
-    # Mark freed blocks reclaimable. Docker Desktop manages its own distros.
     Write-Output 'Trimming free space inside each distro (fstrim) so the compaction can reclaim it...'
     foreach ($target in $targets) {
         if ($target.Name -match '^docker-desktop') {
@@ -1904,10 +1652,6 @@ function Invoke-WslCompaction {
     $script:StepDetail = $parts -join '; '
 }
 
-# ---------------------------------------------------------------------------
-# Step 7: Health check (report only)
-# ---------------------------------------------------------------------------
-
 function Invoke-HealthCheck {
     # Reads, never repairs. A disk / volume that is unhealthy is a FAIL (needs
     # attention now); softer findings are WARNs.
@@ -1982,7 +1726,6 @@ function Invoke-HealthCheck {
         if (@('NTFS', 'ReFS') -notcontains [string]$volume.FileSystemType) {
             continue
         }
-        # Online scan: reports corruption, never repairs or schedules anything.
         Write-Output "  Repair-Volume -DriveLetter $letter -Scan ..."
         try {
             $scan = [string](Repair-Volume -DriveLetter $letter -Scan -ErrorAction Stop)
@@ -2086,15 +1829,9 @@ function Invoke-HealthCheck {
     $script:StepDetail = "$($disks.Count) disk(s) and $($volumes.Count) volume(s) healthy; no recent hardware errors"
 }
 
-# ---------------------------------------------------------------------------
-# Step 8: Optimize / defrag all fixed volumes
-# ---------------------------------------------------------------------------
-
 function Invoke-VolumeOptimization {
-    # Runs Optimize-Volume (defrag or retrim, per media type) on each fixed
-    # NTFS/ReFS volume of the given kind, skipping any whose disk reports it is
-    # unhealthy. Hdd is hard disks only; Other is everything else, including
-    # volumes of unknown media, so every volume lands in exactly one of the two.
+    # Optimize-Volume on each fixed NTFS/ReFS volume of the given kind, skipping unhealthy disks.
+    # Hdd is hard disks only; Other is the rest (incl. unknown media), so each volume lands in exactly one.
     param(
         [Parameter(Mandatory)] [ValidateSet('Hdd', 'Other')] [string] $Media
     )
@@ -2123,8 +1860,7 @@ function Invoke-VolumeOptimization {
     foreach ($volume in $targets) {
         $letter = [string]$volume.DriveLetter
 
-        # Guard: don't spend hours thrashing a disk that says it is failing -
-        # back it up first. (Unknown health, e.g. Storage Spaces, goes ahead.)
+        # Don't thrash a failing disk for hours; back it up first. (Unknown health goes ahead.)
         $health = Get-VolumeDiskHealth -DriveLetter $letter
         if ($health -and $health -ne 'Healthy') {
             Write-Warning "  ${letter}: skipped - its disk reports $health; back it up and check it before optimizing"
@@ -2134,8 +1870,6 @@ function Invoke-VolumeOptimization {
 
         Write-Output "Optimize-Volume -DriveLetter $letter  ($($volume.FileSystemType))"
         try {
-            # No -Defrag / -ReTrim / -Analyze: Windows runs the media-appropriate
-            # optimization for each volume (defrag on HDD, retrim on SSD).
             Optimize-Volume -DriveLetter $letter -Verbose -ErrorAction Stop
             $optimized.Add("${letter}:")
         }
@@ -2161,13 +1895,9 @@ function Invoke-VolumeOptimization {
     $script:StepDetail = "optimized $($optimized -join ' ')"
 }
 
-# ---------------------------------------------------------------------------
-# Step 9: Microsoft Defender signature update + scan
-# ---------------------------------------------------------------------------
-
 function Invoke-DefenderMaintenance {
-    # Updates Defender signatures and runs a scan. An active threat fails the
-    # step; stale signatures or a detection Defender handled only warn.
+    # Updates signatures, runs a quick then a full scan, and has Defender act on active threats.
+    # An active threat or failed scan fails the step; stale signatures or a handled threat warn.
     if (-not (Get-Command -Name Get-MpComputerStatus -ErrorAction SilentlyContinue)) {
         $script:StepStatus = 'SKIP'
         $script:StepDetail = 'Microsoft Defender cmdlets not available'
@@ -2210,8 +1940,6 @@ function Invoke-DefenderMaintenance {
         $warnings.Add('real-time protection is OFF')
     }
 
-    # A quick scan first surfaces common threats within minutes; the full scan
-    # (can take hours) follows.
     $scanStart = Get-Date
     try {
         Invoke-DefenderScan -ScanType QuickScan -Status $status
@@ -2328,13 +2056,8 @@ function Invoke-DefenderScan {
     Write-Output ('{0} finished in {1:hh\:mm\:ss}' -f $ScanType, ((Get-Date) - $started))
 }
 
-# ---------------------------------------------------------------------------
-# Run
-# ---------------------------------------------------------------------------
-
 $script:SelfPath = $PSCommandPath
-# Disk Cleanup "sageset/sagerun" profile number (StateFlags<N> registry values
-# and "cleanmgr /sagerun:N"). Fixed; not a parameter.
+# cleanmgr /sagerun profile number (StateFlags<N>).
 $script:SagerunProfile = 100
 # Per-run logs. Not under %TEMP%: a later run's Disk Cleanup would empty them.
 $script:RunsRoot = Join-Path $env:LOCALAPPDATA 'windows_maintenance\runs'
@@ -2352,9 +2075,8 @@ if ($RunStep) {
     exit 1  # Invoke-MaintenanceStep always exits; this is just a guard.
 }
 
-# Up-front plan + consent, before anything (even the UAC prompt) happens. Not
-# repeated on the elevated relaunch - that only happens after this passed. This
-# is the only prompt in the whole run.
+# Up-front plan and consent, before anything (even UAC); the elevated relaunch skips it.
+# The only prompt of the run.
 if (-not $Relaunched) {
     $plan = Get-MaintenancePlan
     Show-MaintenancePlan -Plan $plan
@@ -2364,11 +2086,8 @@ if (-not $Relaunched) {
     }
 }
 
-# Self-elevate: nearly every step needs Administrator, so if we are not elevated
-# relaunch the whole script elevated in a new console and mirror its exit code.
-# Step windows spawned later inherit this elevation - no further UAC prompts.
-# The elevated console closes when it ends, so it writes summary.txt to its run
-# directory and this window echoes it afterwards.
+# Self-elevate: relaunch elevated in a new console and mirror its exit code. Step windows
+# inherit the elevation. The elevated console writes summary.txt for this window to echo.
 if (-not $script:IsAdmin) {
     Write-Output 'Most steps need Administrator - relaunching elevated (a UAC prompt will appear)...'
     $launchedAt = Get-Date
@@ -2410,7 +2129,6 @@ Invoke-RunRetention -Root $script:RunsRoot -Keep $script:RunsKept
 Write-Output "Windows maintenance run - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Write-Output "Host: $env:COMPUTERNAME   User: $env:USERNAME   Elevated: $script:IsAdmin   Disk Cleanup profile: $script:SagerunProfile"
 Write-Output "Per-step windows and logs: $script:RunDir"
-# Preflight (warnings only) and a restore point before anything changes.
 $spaceBefore = Get-FixedVolumeSpace
 Invoke-Preflight -Space $spaceBefore
 Invoke-RestorePoint
@@ -2482,10 +2200,6 @@ foreach ($plannedStage in $plannedStages) {
     Invoke-StepStage -Lanes $plannedStage.Lanes
 }
 
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-
 # Mirror the summary to summary.txt so the un-elevated launcher window can
 # echo it after this (elevated, auto-closing) console is gone.
 $summaryTranscript = $false
@@ -2510,7 +2224,6 @@ $script:Results |
 
 Write-Output "Per-step output logs: $script:RunDir"
 
-# Free space, start vs end of the run (cleanup and WSL compaction are what move it).
 $spaceAfter = Get-FixedVolumeSpace
 $spaceLines = [System.Collections.Generic.List[string]]::new()
 foreach ($letter in ($spaceBefore.Keys | Sort-Object)) {
