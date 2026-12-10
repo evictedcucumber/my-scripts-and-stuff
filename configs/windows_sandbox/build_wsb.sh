@@ -1,45 +1,69 @@
 #!/usr/bin/env bash
 #
-# build_wsb.sh
+# Regenerates windows_sandbox.wsb with sandbox_setup.ps1 embedded (gzipped,
+# base64) in its LogonCommand, so the .wsb is self-contained and runs from any
+# folder (Windows Sandbox doesn't support relative <HostFolder> paths).
 #
-# Regenerate windows_sandbox.wsb with sandbox_setup.ps1 embedded in its
-# LogonCommand, so the .wsb is a single self-contained file that runs from any
-# folder. Windows Sandbox doesn't support relative <HostFolder> paths, so
-# mapping the script in would tie the .wsb to one absolute location.
-#
-# The script is gzipped and base64-encoded; the LogonCommand decodes it to
-# %TEMP%\sandbox_setup.ps1 inside the sandbox and runs it. Run this after every
-# change to sandbox_setup.ps1 and commit both files.
-#
-# Usage:
-#   build_wsb.sh            Rewrite windows_sandbox.wsb.
-#   build_wsb.sh --check    Exit 1 if windows_sandbox.wsb is out of date.
-#
-# Requirements: bash, coreutils (base64), gzip.
+# Requirements: bash, gzip, base64, tr, diff, mktemp
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_PS1="$SCRIPT_DIR/sandbox_setup.ps1"
 WSB="$SCRIPT_DIR/windows_sandbox.wsb"
+MAX_LOGON_COMMAND=8000 # cmd's limit is 8191 characters
+
+usage() {
+  cat <<'EOF'
+Usage: build_wsb.sh [--check]
+
+Regenerate windows_sandbox.wsb from sandbox_setup.ps1. The script is gzipped and
+base64-encoded into the LogonCommand, which decodes it to %TEMP% inside the
+sandbox and runs it. Run this after every change to sandbox_setup.ps1 and commit
+both files.
+
+Options:
+  --check     Exit 1 if windows_sandbox.wsb is out of date: the embedded script
+              differs from sandbox_setup.ps1, or the rest of the file differs
+              from the template. Writes nothing.
+  -h, --help  Show this help.
+EOF
+}
 
 CHECK=false
-case "${1:-}" in
-  "") ;;
-  --check) CHECK=true ;;
-  -h | --help)
-    sed -n '3,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-    exit 0
-    ;;
-  *)
-    echo "Error: unknown argument: $1" >&2
-    exit 1
-    ;;
-esac
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) CHECK=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      echo "Error: unexpected argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+if [[ $# -gt 0 ]]; then
+  echo "Error: unexpected argument: $1" >&2
+  usage >&2
+  exit 1
+fi
 
-for cmd in base64 gzip; do
+for cmd in base64 gzip tr diff mktemp; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Error: '$cmd' not found." >&2
+    echo "Error: required command '$cmd' not found in PATH." >&2
     exit 1
   fi
 done
@@ -49,15 +73,17 @@ if [[ ! -f "$SETUP_PS1" ]]; then
   exit 1
 fi
 
-# -n leaves the file name and timestamp out of the gzip header, so the output
-# only changes when the script does.
-payload="$(gzip -9 -n <"$SETUP_PS1" | base64 -w0)"
-
 # Single quotes only inside the command (it is wrapped in double quotes), and
 # & is written as &amp; because this is XML.
-logon_command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"\$p = Join-Path \$env:TEMP 'sandbox_setup.ps1'; \$b = [Convert]::FromBase64String('$payload'); \$g = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,\$b)), [IO.Compression.CompressionMode]::Decompress); \$f = [IO.File]::Create(\$p); \$g.CopyTo(\$f); \$f.Close(); &amp; \$p\""
-
 render() {
+  local payload="$1"
+  local logon_command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"\$p = Join-Path \$env:TEMP 'sandbox_setup.ps1'; \$b = [Convert]::FromBase64String('$payload'); \$g = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,\$b)), [IO.Compression.CompressionMode]::Decompress); \$f = [IO.File]::Create(\$p); \$g.CopyTo(\$f); \$f.Close(); &amp; \$p\""
+
+  if ((${#logon_command} > MAX_LOGON_COMMAND)); then
+    echo "Error: LogonCommand is ${#logon_command} characters, over the $MAX_LOGON_COMMAND limit (cmd allows 8191). Shrink sandbox_setup.ps1." >&2
+    return 1
+  fi
+
   cat <<EOF
 <Configuration>
   <!--
@@ -76,6 +102,13 @@ render() {
 
     Requirements: Windows 11 with the Windows Sandbox feature enabled.
   -->
+  <vGPU>Default</vGPU>
+  <Networking>Enable</Networking>
+  <AudioInput>Disable</AudioInput>
+  <VideoInput>Disable</VideoInput>
+  <ProtectedClient>Default</ProtectedClient>
+  <PrinterRedirection>Disable</PrinterRedirection>
+  <ClipboardRedirection>Default</ClipboardRedirection>
   <LogonCommand>
     <Command>$logon_command</Command>
   </LogonCommand>
@@ -83,14 +116,54 @@ render() {
 EOF
 }
 
-if [[ "$CHECK" == true ]]; then
-  if ! diff -q <(render) "$WSB" >/dev/null 2>&1; then
-    echo "Error: $WSB is out of date; run $0 and commit the result." >&2
-    exit 1
+# Prints the base64 payload embedded in the existing .wsb, or nothing.
+extract_payload() {
+  [[ -f "$WSB" ]] || return 0
+  grep -o "FromBase64String('[A-Za-z0-9+/=]*')" "$WSB" | head -n 1 | sed "s/^FromBase64String('//; s/')\$//" || true
+}
+
+# Exit 0 if the .wsb is current, 1 if stale; errors out if diff itself fails.
+check() {
+  local payload status=0
+  payload="$(extract_payload)"
+  if [[ -z "$payload" ]]; then
+    echo "Error: no embedded script found in $WSB; run $0 and commit the result." >&2
+    return 1
   fi
+
+  # Compare the decoded script, not the compressed bytes: gzip output can
+  # differ between builds without the script changing.
+  diff -q "$SETUP_PS1" <(printf '%s' "$payload" | base64 -d | gzip -dc 2>/dev/null) >/dev/null 2>&1 || status=$?
+  if [[ $status -ne 0 ]]; then
+    echo "Error: the script embedded in $WSB differs from sandbox_setup.ps1; run $0 and commit the result." >&2
+    return 1
+  fi
+
+  # Everything but the payload: render with the payload already in the file.
+  status=0
+  diff -q <(render "$payload") "$WSB" >/dev/null 2>&1 || status=$?
+  if [[ $status -eq 1 ]]; then
+    echo "Error: $WSB no longer matches the template; run $0 and commit the result." >&2
+    return 1
+  elif [[ $status -ne 0 ]]; then
+    echo "Error: diff failed (exit $status) while checking $WSB." >&2
+    exit 2
+  fi
+}
+
+if [[ "$CHECK" == true ]]; then
+  check
   echo "windows_sandbox.wsb is up to date."
   exit 0
 fi
 
-render >"$WSB"
-echo "Wrote $WSB (${#logon_command} character LogonCommand)."
+tmp="$(mktemp "$WSB.XXXXXX")"
+trap 'rm -f -- "$tmp"' EXIT
+
+# -n leaves the file name and timestamp out of the gzip header, so the output
+# only changes when the script does.
+payload="$(gzip -9 -n <"$SETUP_PS1" | base64 | tr -d '\n')"
+render "$payload" >"$tmp"
+chmod 644 "$tmp"
+mv -- "$tmp" "$WSB"
+echo "Wrote $WSB."

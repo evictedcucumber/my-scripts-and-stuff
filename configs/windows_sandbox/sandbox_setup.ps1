@@ -47,11 +47,16 @@ $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with
 # ---------------------------------------------------------------------------
 
 # Pinned so the downloaded script can't change underneath us. When bumping the
-# commit, re-check the script and update the hash. Source:
+# commit, re-check the script and update the hash: download the file at the
+# pinned commit URL below and run
+#   (Get-FileHash -Algorithm SHA256 -Path .\Install-Microsoft-Store.ps1).Hash
+# Source:
 # https://github.com/ThioJoe/Windows-Sandbox-Tools/blob/<commit>/Installer%20Scripts/Install-Microsoft-Store.ps1
 $StoreScriptCommit = 'c4b68ac6bfd99fcd109aee9f236e561f868b2f68'
 $StoreScriptSha256 = 'EA370118B190AAEF260ECE514722130E8104736A8853866D24B7E3296BA7CFF9'
 $StoreScriptUrl = "https://raw.githubusercontent.com/ThioJoe/Windows-Sandbox-Tools/$StoreScriptCommit/Installer%20Scripts/Install-Microsoft-Store.ps1"
+
+$WinGetClientVersion = '1.29.380'
 
 $LogPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'sandbox_setup.log'
 
@@ -70,7 +75,8 @@ function Enable-DarkMode {
 
 function Install-Winget {
     Install-PackageProvider -Name NuGet -Force | Out-Null
-    Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
+    Install-Module -Name Microsoft.WinGet.Client -RequiredVersion $WinGetClientVersion -Force -Repository PSGallery | Out-Null
+    Import-Module -Name Microsoft.WinGet.Client -RequiredVersion $WinGetClientVersion
     Repair-WinGetPackageManager -AllUsers
 
     # The App Installer alias lives here, and this session's PATH may predate it.
@@ -87,7 +93,7 @@ function Install-MicrosoftStore {
     New-Item -ItemType Directory -Path $scratch -Force | Out-Null
     $installer = Join-Path $scratch 'Install-Microsoft-Store.ps1'
 
-    Invoke-WebRequest -Uri $StoreScriptUrl -OutFile $installer -UseBasicParsing
+    Invoke-WebRequest -Uri $StoreScriptUrl -OutFile $installer -UseBasicParsing -TimeoutSec 60
     $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
     if ($hash -ne $StoreScriptSha256) {
         throw "Install-Microsoft-Store.ps1 hash mismatch: expected $StoreScriptSha256, got $hash"
@@ -95,8 +101,13 @@ function Install-MicrosoftStore {
 
     # Run it in its own process: it calls `exit` and may Read-Host on errors,
     # and neither should end or stall this script's remaining steps.
+    # Its output goes to files and is replayed here so the transcript keeps it.
+    $stdout = Join-Path $scratch 'stdout.txt'
+    $stderr = Join-Path $scratch 'stderr.txt'
     $proc = Start-Process -FilePath powershell.exe -Wait -PassThru -NoNewWindow -WorkingDirectory $scratch `
-        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$installer`"")
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$installer`"")
+    Get-Content -Path $stdout, $stderr -ErrorAction SilentlyContinue | Write-Output
     if ($proc.ExitCode -ne 0) {
         throw "Install-Microsoft-Store.ps1 exited with $($proc.ExitCode)"
     }
@@ -110,7 +121,7 @@ function Install-MicrosoftStore {
 }
 
 function Invoke-ExplorerRestart {
-    Stop-Process -Name explorer -Force
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
     # Explorer usually respawns by itself; start it only if it hasn't.
     Start-Sleep -Seconds 3
     if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
@@ -136,7 +147,8 @@ foreach ($name in $steps.Keys) {
     Write-Output "==> $name"
     try {
         & $steps[$name]
-    } catch {
+    }
+    catch {
         Write-Warning "$name failed: $($_.Exception.Message)"
         $failed.Add($name)
     }
@@ -145,7 +157,8 @@ foreach ($name in $steps.Keys) {
 Write-Output ''
 if ($failed.Count -gt 0) {
     Write-Warning "Setup finished with failures: $($failed -join ', '). Log: $LogPath"
-} else {
+}
+else {
     Write-Output "Setup complete. Log: $LogPath"
 }
 
