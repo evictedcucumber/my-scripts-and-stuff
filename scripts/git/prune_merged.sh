@@ -10,7 +10,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help]
+Usage: prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help] [--]
 
 Remove clean, merged worktrees and delete merged local branches in the current
 git repo. Run from anywhere inside the repo. Prints the plan and asks before
@@ -19,12 +19,16 @@ changing anything.
 A branch counts as merged when it is an ancestor of the base (regular or
 fast-forward merge), when all its commits' patches are already in the base
 (rebase merge), or when its combined diff matches one base commit (squash
-merge). A worktree is removed only if it is merged, clean (no staged, unstaged
-or untracked changes; gitignored files go with it), unlocked, has no operation
-in progress, holds no other worktree, is not on the base branch, and is neither
-the main worktree nor the current one. A branch is deleted only if merged and
-not checked out in a kept worktree. Stale worktree entries (directory gone) are
-pruned. The base branch is never touched.
+merge). If origin/BASE exists, merged into that counts too. A branch with no
+commits of its own yet (its reflog holds only creation or rename entries, not from a remote branch) is never merged,
+so new branches survive. A worktree is removed only if it is merged, clean (no
+staged, unstaged or untracked changes; gitignored files go with it), unlocked,
+has no operation in progress, holds no other worktree, is not on the base
+branch, and is neither the main worktree nor the current one. The plan lists the gitignored paths that
+go with a worktree. A branch is deleted only if merged and not checked out in a
+kept worktree. Worktrees whose directory is missing (for example an unmounted
+drive) are kept and reported; run `git worktree prune` yourself for those. The
+base branch is never touched.
 
 Everything is re-checked after confirmation; anything that changed since the
 plan is not touched and counts as a failure. Deleted branches are reported with their old SHA.
@@ -72,13 +76,26 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
-    *)
-      echo "Error: unknown argument: $1" >&2
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
       usage >&2
       exit 1
       ;;
+    *)
+      break
+      ;;
   esac
 done
+
+if [[ $# -gt 0 ]]; then
+  echo "Error: unexpected argument: $1" >&2
+  usage >&2
+  exit 1
+fi
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "Error: not inside a git repository" >&2
@@ -92,34 +109,91 @@ fi
 
 CURRENT_TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
 
-# Merged = ancestor of BASE, or all patches already in BASE, or squash-equivalent.
-is_merged() {
-  local ref="$1" mb cherry merges tree squash
+# Refs to check merges against: the local base, plus origin's when it exists.
+TARGETS=("refs/heads/$BASE")
+if git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null; then
+  TARGETS+=("refs/remotes/origin/$BASE")
+fi
 
-  if git merge-base --is-ancestor "$ref" "refs/heads/$BASE"; then
+# A branch with no commits of its own has a reflog of only creation and rename
+# entries, and was not created from a remote-tracking ref (that one already has
+# commits). Its tip being an ancestor of the base then proves nothing. Without a
+# reflog to ask (detached commit, logs off or expired), fall back to the tip
+# equalling the local base tip.
+no_commits_yet() {
+  local ref="$1" entry from log=()
+  if [[ "$ref" == refs/heads/* ]]; then
+    mapfile -t log < <(git reflog show --format=%gs "$ref" 2>/dev/null)
+  fi
+  if ((${#log[@]} == 0)); then
+    [[ "$(git rev-parse "$ref^{commit}")" == "$(git rev-parse "refs/heads/$BASE")" ]]
+    return
+  fi
+  for entry in "${log[@]}"; do
+    case "$entry" in
+      [Bb]"ranch: renamed "*) ;;
+      "branch: Created from "*)
+        from="${entry#branch: Created from }"
+        [[ "$from" == refs/remotes/* || "$from" == remotes/* ]] && return 1
+        git rev-parse --verify --quiet "refs/remotes/$from^{commit}" >/dev/null && return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+unmerged_reason() {
+  if no_commits_yet "$1"; then
+    echo "no commits yet"
+  else
+    echo "not merged into $BASE"
+  fi
+}
+
+# merged_into REF TARGET: ancestor of TARGET, or all patches already in it, or
+# squash-equivalent. Sets MERGED_HOW on success.
+merged_into() {
+  local ref="$1" target="$2" mb cherry merges tree squash
+
+  if git merge-base --is-ancestor "$ref" "$target"; then
+    MERGED_HOW="ancestor of ${target#refs/*/}"
     return 0
   fi
-  mb=$(git merge-base "refs/heads/$BASE" "$ref") || return 1
+  mb=$(git merge-base "$target" "$ref") || return 1
 
   # git cherry ignores merge commits, so it can't vouch for a branch with any.
-  merges=$(git rev-list --merges -n 1 "$ref" --not "refs/heads/$BASE") || return 1
+  merges=$(git rev-list --merges -n 1 "$ref" --not "$target") || return 1
   if [[ -z "$merges" ]]; then
-    cherry=$(git cherry "refs/heads/$BASE" "$ref") || return 1
+    cherry=$(git cherry "$target" "$ref") || return 1
     if [[ -n "$cherry" ]] && ! grep -q '^+' <<<"$cherry"; then
+      MERGED_HOW="patches already in ${target#refs/*/}"
       return 0
     fi
   fi
 
   # Squash check: build a throwaway commit of the branch's tree on the merge
-  # base; git cherry then reports "-" if BASE has an equivalent patch.
+  # base; git cherry then reports "-" if TARGET has an equivalent patch.
   tree=$(git rev-parse "$ref^{tree}") || return 1
   [[ "$tree" == "$(git rev-parse "$mb^{tree}")" ]] && return 1
   # Throwaway identity, so commit-tree works without user.name/email.
   squash=$(GIT_AUTHOR_NAME=prune GIT_AUTHOR_EMAIL=prune@localhost \
     GIT_COMMITTER_NAME=prune GIT_COMMITTER_EMAIL=prune@localhost \
     git commit-tree "$tree" -p "$mb" -m squash) || return 1
-  cherry=$(git cherry "refs/heads/$BASE" "$squash") || return 1
-  [[ "$cherry" == "-"* ]]
+  cherry=$(git cherry "$target" "$squash") || return 1
+  [[ "$cherry" == "-"* ]] || return 1
+  MERGED_HOW="squash-equivalent in ${target#refs/*/}"
+}
+
+# Sets MERGED_HOW to the first target the ref is merged into.
+MERGED_HOW=""
+is_merged() {
+  local target
+  no_commits_yet "$1" && return 1
+  for target in "${TARGETS[@]}"; do
+    merged_into "$1" "$target" && return 0
+  done
+  return 1
 }
 
 worktree_status() {
@@ -152,12 +226,9 @@ rebasing_branch() {
 
 ALL_WT=()
 WT_REMOVE=()
-WT_PRUNE=()
-PRUNE_BLOCKERS=()
-PRUNE_BRANCHES=()
 BR_DELETE=()
 SKIPPED=()
-declare -A KEEP_BRANCH=() WT_HEAD=() WT_BRANCH=() WT_NOTE=() BR_SHA=()
+declare -A KEEP_BRANCH=() WT_HEAD=() WT_BRANCH=() WT_NOTE=() BR_SHA=() BR_NOTE=() WT_IGNORED=()
 
 # Globals describing the worktree being parsed (reset per entry); consider_worktree
 # and rebasing_branch read and set them.
@@ -172,7 +243,7 @@ keep_worktree() {
 }
 
 consider_worktree() {
-  local label="worktree $wt_path${wt_branch:+ [$wt_branch]}" status ignored
+  local wt_ref label="worktree $wt_path${wt_branch:+ [$wt_branch]}" status ignored=()
 
   if ((wt_index == 0 || wt_bare)); then
     ((wt_bare)) || ALL_WT+=("$wt_path")
@@ -184,13 +255,7 @@ consider_worktree() {
     return 0
   fi
   if ((wt_prunable)); then
-    if [[ -z "$wt_branch" ]] && ! is_merged "$wt_head"; then
-      PRUNE_BLOCKERS+=("$wt_path")
-      SKIPPED+=("$label: directory missing and detached HEAD $wt_head isn't merged into $BASE")
-      return 0
-    fi
-    WT_PRUNE+=("$wt_path")
-    [[ -n "$wt_branch" ]] && PRUNE_BRANCHES+=("$wt_branch")
+    keep_worktree "$label: directory missing (git worktree prune drops the entry)" "checked out in missing worktree $wt_path"
     return 0
   fi
 
@@ -217,17 +282,24 @@ consider_worktree() {
     keep_worktree "$label: uncommitted or untracked changes" "$kept"
     return 0
   fi
-  if ! is_merged "$wt_head"; then
-    keep_worktree "$label: not merged into $BASE" "$kept"
+  # Judge a branch checkout by its branch (it has a reflog), else by the commit.
+  wt_ref="$wt_head"
+  [[ -n "$wt_branch" ]] && wt_ref="refs/heads/$wt_branch"
+  if ! is_merged "$wt_ref"; then
+    keep_worktree "$label: $(unmerged_reason "$wt_ref")" "$kept"
     return 0
   fi
 
-  ignored=$(git -C "$wt_path" status --porcelain --ignored --untracked-files=normal | grep -c '^!!' || true)
-  ((ignored > 0)) && WT_NOTE["$wt_path"]=" ($ignored gitignored path(s) go with it)"
+  mapfile -t ignored < <(git -C "$wt_path" status --porcelain --ignored --untracked-files=normal | grep '^!! ' || true)
+  WT_NOTE["$wt_path"]="${wt_branch:+ [$wt_branch]} (merged: $MERGED_HOW)"
+  ignored=("${ignored[@]#'!! '}")
+  if ((${#ignored[@]} > 0)); then
+    WT_IGNORED["$wt_path"]=$(printf '\n      gitignored, lost with it: %s' "${ignored[@]:0:10}")
+    ((${#ignored[@]} > 10)) && WT_IGNORED["$wt_path"]+=$'\n      '"+$((${#ignored[@]} - 10)) more"
+  fi
   WT_HEAD["$wt_path"]="$wt_head"
   WT_BRANCH["$wt_path"]="$wt_branch"
   WT_REMOVE+=("$wt_path")
-  [[ -n "$wt_branch" ]] && WT_NOTE["$wt_path"]+=" [$wt_branch]"
   return 0
 }
 
@@ -271,16 +343,6 @@ for path in "${WT_REMOVE[@]}"; do
 done
 WT_REMOVE=("${REMOVABLE[@]}")
 
-if ((${#WT_PRUNE[@]} > 0 && ${#PRUNE_BLOCKERS[@]} > 0)); then
-  for path in "${WT_PRUNE[@]}"; do
-    SKIPPED+=("worktree $path: directory missing, but git worktree prune would also drop ${PRUNE_BLOCKERS[0]}")
-  done
-  for branch in "${PRUNE_BRANCHES[@]}"; do
-    KEEP_BRANCH["$branch"]="checked out in stale worktree that can't be pruned"
-  done
-  WT_PRUNE=()
-fi
-
 mapfile -t BRANCHES < <(git for-each-ref --format='%(refname)' refs/heads/)
 for ref in "${BRANCHES[@]}"; do
   branch="${ref#refs/heads/}"
@@ -290,9 +352,10 @@ for ref in "${BRANCHES[@]}"; do
     continue
   fi
   if ! is_merged "$ref"; then
-    SKIPPED+=("branch $branch: not merged into $BASE")
+    SKIPPED+=("branch $branch: $(unmerged_reason "$ref")")
     continue
   fi
+  BR_NOTE["$branch"]="$MERGED_HOW"
   BR_SHA["$branch"]=$(git rev-parse "$ref")
   BR_DELETE+=("$branch")
 done
@@ -309,15 +372,18 @@ print_list() {
 
 WT_LABELS=()
 for path in "${WT_REMOVE[@]}"; do
-  WT_LABELS+=("$path${WT_NOTE[$path]:-}")
+  WT_LABELS+=("$path${WT_NOTE[$path]:-}${WT_IGNORED[$path]:-}")
+done
+BR_LABELS=()
+for branch in "${BR_DELETE[@]}"; do
+  BR_LABELS+=("$branch (${BR_NOTE[$branch]})")
 done
 
 print_list "Worktrees to remove:" "${WT_LABELS[@]}"
-print_list "Stale worktree entries to prune (directory missing):" "${WT_PRUNE[@]}"
-print_list "Branches to delete:" "${BR_DELETE[@]}"
+print_list "Branches to delete:" "${BR_LABELS[@]}"
 print_list "Kept:" "${SKIPPED[@]}"
 
-if ((${#WT_REMOVE[@]} + ${#WT_PRUNE[@]} + ${#BR_DELETE[@]} == 0)); then
+if ((${#WT_REMOVE[@]} + ${#BR_DELETE[@]} == 0)); then
   echo "Nothing to prune."
   exit 0
 fi
@@ -352,14 +418,6 @@ for path in "${WT_REMOVE[@]}"; do
   fi
   echo "Removed worktree $path"
 done
-
-if ((${#WT_PRUNE[@]} > 0)); then
-  if git worktree prune; then
-    echo "Pruned stale worktree entries"
-  else
-    FAILED+=("git worktree prune")
-  fi
-fi
 
 for branch in "${BR_DELETE[@]}"; do
   sha="${BR_SHA[$branch]}"
