@@ -29,16 +29,27 @@
     pending reboot, restart the machine yourself.
 
     Logs: each run writes a folder with every step's output.log and summary.txt
-    under %LOCALAPPDATA%\windows_maintenance\runs (the path is printed at the
-    start and end). The newest 10 runs are kept.
+    under %ProgramData%\windows_maintenance\runs (the path is printed at the
+    start and end). That folder is readable and writable only by
+    Administrators and SYSTEM, except summary.txt, which the invoking user can
+    read, and the user-scope winget step's folder, which the invoking user can
+    read and where only that step's pid, result and output log files are
+    writable by that user. The newest 10 runs
+    are kept. A run that dies on an unexpected error writes it to error.txt in
+    its folder. Only one run can be active at a time.
+
+    Every step has a time limit (1 to 10 hours; longest for Windows Update, the
+    HDD defrag and Defender). A step that exceeds it is stopped and reported
+    as WARN.
 
     Stages (each starts when the previous one has finished):
       a. One at a time: Windows Update, driver updates, winget (user), winget
          (system), health check.
-      b. In parallel: integrity check, Disk Cleanup and WSL compaction (in that
-         order), alongside the HDD defrag.
-      c. Retrim of the remaining (SSD) volumes.
-      d. Microsoft Defender, alone.
+      b. In parallel: integrity check then Disk Cleanup, alongside the HDD
+         defrag.
+      c. WSL compaction, alone.
+      d. Retrim of the remaining (SSD) volumes.
+      e. Microsoft Defender, alone.
 
     Steps:
       Windows Update - installs software updates, including Office and other
@@ -56,28 +67,42 @@
         number of failures. Upgrading Microsoft.WSL runs "wsl --shutdown".
         To skip packages, copy winget_ignore.sample.txt to winget_ignore.txt
         next to this script and list one winget package Id per line (the Id
-        column of "winget list"; "#" comments allowed). Listed packages are
-        pinned for the run and unpinned afterwards; existing pins are kept.
+        column of "winget list": letters, digits, ".", "_", "+" and "-", not
+        starting with "-").
+        Blank lines, whole-line "#" comments and trailing " # comment" text
+        are ignored; any other line is skipped with a warning. Listed
+        packages are pinned for the run and unpinned afterwards; existing
+        pins are kept. The pins this script adds are recorded, so pins left
+        behind by a run that was killed are removed at the next start (a pin
+        that cannot be removed stays recorded for the next one). If a
+        listed package cannot be pinned, the pass skips "upgrade --all" and
+        is WARN, so a package on the list is never upgraded.
 
       System file integrity - "DISM /Online /Cleanup-Image /RestoreHealth", then
         "sfc /scannow". Unrepairable corruption fails the step; a repair is
         reported. Repairing from an ISO is left to you.
 
-      Disk Cleanup - runs Disk Cleanup on every fixed drive (not just C:),
-        skipping Downloads, Previous Installations (Windows.old), Device Driver
-        Packages and Windows ESD installation files, then trims the WinSxS
-        component store. Reports the space freed per drive. If the integrity
-        step failed, the component store cleanup is skipped (WARN).
+      Disk Cleanup - runs Disk Cleanup on every fixed drive (not just C:). It
+        deletes what the other Disk Cleanup handlers offer: the Recycle Bin,
+        temp files, thumbnails, Delivery Optimization and Windows Update
+        leftovers, and so on. It keeps Downloads, Previous Installations
+        (Windows.old), Device Driver Packages, Windows ESD installation files,
+        system error memory dumps and minidumps, Windows error reports and
+        language packs. Then it trims the WinSxS component store. If the
+        integrity step failed, the component store cleanup is skipped (WARN).
 
       WSL disk compaction - WSL 2 disks never shrink on their own. Runs "fstrim"
-        in each distro, "wsl --shutdown", then "Optimize-VHD -Mode Full" on each
+        in each distro that is already running (stopped distros are not
+        started), "wsl --shutdown", then "Optimize-VHD -Mode Full" on each
         distro's .vhdx and reports the space reclaimed. WSL is left stopped.
-        Disks are skipped (SKIP/WARN, never FAIL) when the Hyper-V module or
-        service is missing, the host disk is unhealthy or short of free space,
-        or the image is attached or locked; WSL is only shut down when
-        compaction can go ahead. A power loss mid-compaction can corrupt a
-        distro disk: keep backups ("wsl --export"). Distros are read from the
-        current user, so elevate with the same account.
+        The step is skipped (SKIP) when the Hyper-V module or service is
+        missing, and a disk is skipped (WARN) when its host disk is unhealthy
+        or short of free space; all of that is checked before WSL is shut
+        down, which only happens when at least one disk can be compacted.
+        After the shutdown each image is checked again and skipped (WARN) if
+        it is still locked or attached. A power loss mid-compaction can
+        corrupt a distro disk: keep backups ("wsl --export"). Distros are
+        read from the current user, so elevate with the same account.
 
       Health check (report only) - physical disk health, SSD wear, temperature
         and error counters, an online filesystem scan per volume (never
@@ -104,8 +129,14 @@
     a step's console window). Do not pass by hand.
 
 .PARAMETER RunDir
-    Internal. The run directory a -RunStep child reads and writes (result JSON
+    Internal. The run directory: chosen by the launcher for the elevated
+    relaunch, and the directory a -RunStep child reads and writes (result JSON
     and output.log). Set by the orchestrator.
+
+.PARAMETER Nonce
+    Internal. A random per-run token. -Relaunched and -RunStep are refused
+    without it, and a -RunStep child must also find it in its step folder
+    inside the Administrators-only run directory. Do not pass by hand.
 
 .EXAMPLE
     .\windows_maintenance.ps1
@@ -118,8 +149,10 @@
       - Windows 10 / 11 (or matching Server) and PowerShell 5.1+. No
         #Requires -RunAsAdministrator: the script self-elevates.
       - Internet access for Windows Update, driver updates and winget.
-      - PSWindowsUpdate, installed from the PowerShell Gallery (CurrentUser) if
-        absent; this may prompt once to trust PSGallery on a locked-down host.
+      - PSWindowsUpdate 2.2.1.5, installed for all users from the PowerShell
+        Gallery if that exact version is absent from Program Files (an older
+        copy is left in place); this may prompt once to trust PSGallery on a
+        locked-down host.
       - winget (App Installer).
       - WSL compaction: the Hyper-V PowerShell module
         (Microsoft-Hyper-V-Management-PowerShell) and the Hyper-V Virtual
@@ -127,6 +160,16 @@
         skipped and WSL is left alone.
       - Restore point: System Protection enabled on the system drive.
       - Disk Cleanup: cleanmgr.exe (an optional feature on Server).
+
+    Security: the elevated run executes this script and reads winget_ignore.txt
+    with -ExecutionPolicy Bypass, so keep both in a folder that only
+    Administrators can write to; anyone who can edit them can run code as
+    Administrator.
+
+    The elevated processes load modules only from the machine-wide module
+    paths (not the per-user folders), import PSWindowsUpdate from Program
+    Files, and run winget only from the App Installer package under Program
+    Files, never from PATH.
 
     Written for desktops: there are no battery / AC-power checks.
 #>
@@ -140,7 +183,9 @@ param(
     [switch]$Relaunched,
     [ValidateSet('WindowsUpdate', 'DriverUpdate', 'Winget', 'WingetSystem', 'Integrity', 'DiskCleanup', 'WslCompact', 'HealthCheck', 'DefragHdd', 'OptimizeOther', 'Defender')]
     [string]$RunStep,
-    [string]$RunDir
+    [string]$RunDir,
+    [ValidatePattern('^[0-9a-f]{32}$')]
+    [string]$Nonce
 )
 
 Set-StrictMode -Version Latest
@@ -151,7 +196,8 @@ $ErrorActionPreference = 'Stop'
 # progress with Write-Output and reports via $script:StepDetail; $script:StepStatus =
 # 'WARN' | 'SKIP' | 'FAIL' down-grades it from OK (throwing also means FAIL);
 # $script:RebootRequired flags a pending reboot. Adding a step: add it to the -RunStep
-# ValidateSet, $script:StepTitles, the switch in Invoke-MaintenanceStep and $plannedStages.
+# ValidateSet, $script:StepTitles, $script:StepTimeoutMinutes, the switch in
+# Invoke-MaintenanceStep and $plannedStages.
 
 $script:Results = [System.Collections.Generic.List[psobject]]::new()
 $script:RebootRequired = $false
@@ -173,6 +219,20 @@ $script:StepTitles = @{
     OptimizeOther = 'Optimize SSD / other volumes'
     Defender      = 'Microsoft Defender update + scan'
 }
+# Minutes a step window may run before the orchestrator stops it and records WARN.
+$script:StepTimeoutMinutes = @{
+    WindowsUpdate = 240
+    DriverUpdate  = 120
+    Winget        = 90
+    WingetSystem  = 90
+    Integrity     = 120
+    DiskCleanup   = 120
+    WslCompact    = 120
+    HealthCheck   = 60
+    DefragHdd     = 360
+    OptimizeOther = 120
+    Defender      = 600
+}
 $script:HostExe = (Get-Process -Id $PID).Path
 if ([string]::IsNullOrEmpty($script:HostExe)) {
     $script:HostExe = 'powershell.exe'
@@ -184,58 +244,272 @@ function Test-Administrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Initialize-MachineModulePath {
+    # An elevated process would otherwise autoload modules from the user-writable
+    # per-user module folders, which precede Program Files in PSModulePath.
+    $machinePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+    if ([string]::IsNullOrWhiteSpace($machinePath)) {
+        throw 'The machine-wide PSModulePath is not set; refusing to load modules elevated.'
+    }
+    $env:PSModulePath = $machinePath
+}
+
+function Get-RunNonce {
+    $bytes = [byte[]]::new(16)
+    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $generator.GetBytes($bytes)
+    }
+    finally {
+        $generator.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+function Assert-NotReparsePoint {
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to use ${Path}: it is a reparse point (symlink or junction)."
+    }
+}
+
+function Initialize-AdminOnlyDirectory {
+    # Creates the directory if needed and limits it to Administrators and SYSTEM
+    # (protected: no inherited rules). An existing directory must already belong to
+    # one of them, otherwise a standard user could have created it first.
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    $admins = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $system = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($admins, $system)) {
+        $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        # Created with the ACL in one step: New-Item then Set-Acl would briefly
+        # leave the folder inheriting the parent's Users-create rule.
+        [System.IO.Directory]::CreateDirectory($Path, $security) | Out-Null
+        return
+    }
+
+    Assert-NotReparsePoint -Path $Path
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($owner -ne $admins -and $owner -ne $system) {
+        throw "Refusing to use ${Path}: it is owned by $owner, not Administrators or SYSTEM."
+    }
+    Set-Acl -LiteralPath $Path -AclObject $security
+}
+
+function Invoke-DirectoryRemoval {
+    # rd /s deletes a junction or symlink itself and never descends into it, even one
+    # swapped in after the folder was listed; Remove-Item -Recurse can follow it.
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    & (Join-Path $env:SystemRoot 'System32\cmd.exe') /d /c rd /s /q $Path | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "rd /s /q exited $LASTEXITCODE for $Path"
+    }
+}
+
+function Invoke-ProcessTreeKill {
+    param(
+        [Parameter(Mandatory)] [int] $ProcessId
+    )
+
+    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    & $taskkill /PID $ProcessId /T /F | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "taskkill could not stop process $ProcessId (exit $LASTEXITCODE)."
+    }
+}
+
+function Read-StepResult {
+    # result.json comes from a step window (the user-scope winget step runs
+    # unelevated), so it is untrusted: return only validated fields, or $null.
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 65536) {
+            Write-Verbose "Ignoring $Path (reparse point or too large)."
+            return $null
+        }
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    }
+    catch {
+        Write-Verbose "Could not read ${Path}: $($_.Exception.Message)"
+        return $null
+    }
+
+    $status = [string](Get-PropertyValue -InputObject $raw -Name 'Status')
+    if (@('OK', 'WARN', 'SKIP', 'FAIL') -cnotcontains $status) {
+        return $null
+    }
+    $detail = ([string](Get-PropertyValue -InputObject $raw -Name 'Detail')) -replace '[\x00-\x1F\x7F]', ' '
+    if ($detail.Length -gt 1000) {
+        $detail = $detail.Substring(0, 1000)
+    }
+    return [pscustomobject]@{
+        Status         = $status
+        Detail         = $detail
+        RebootRequired = ($true -eq (Get-PropertyValue -InputObject $raw -Name 'RebootRequired'))
+    }
+}
+
+function Test-StepAuthorized {
+    # Child side: this -RunStep was launched by the orchestrator of this machine. The
+    # run directory must be a direct child of the Administrators-only runs root, and
+    # the step folder in it must hold the nonce passed on the command line.
+    param(
+        [Parameter(Mandatory)] [string] $RunDir,
+        [Parameter(Mandatory)] [string] $Step,
+        [Parameter(Mandatory)] [string] $Nonce
+    )
+
+    try {
+        $fullRunDir = [System.IO.Path]::GetFullPath($RunDir)
+        if ((Split-Path -Path $fullRunDir -Parent) -ine $script:RunsRoot -or
+            (Split-Path -Path $fullRunDir -Leaf) -notmatch '^\d{8}_\d{6}$') {
+            return $false
+        }
+        $nonceFile = Join-Path (Join-Path $fullRunDir $Step) 'nonce.txt'
+        if (-not (Test-Path -LiteralPath $nonceFile)) {
+            return $false
+        }
+        return ((Get-Content -LiteralPath $nonceFile -Raw -Encoding ASCII).Trim() -ceq $Nonce)
+    }
+    catch {
+        Write-Verbose "Nonce check failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Format-ProcessArgument {
-    # Start-Process joins -ArgumentList tokens unquoted, so quote values with whitespace.
+    # Start-Process joins -ArgumentList tokens unquoted, so quote values the way
+    # CommandLineToArgvW reads them: backslashes are literal except before a quote.
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Value
     )
 
-    if ($Value -match '\s') {
-        return '"' + $Value + '"'
+    if ($Value -ne '' -and $Value -notmatch '[\s"]') {
+        return $Value
     }
-    return $Value
+    $escaped = $Value -replace '(\\*)"', '$1$1\"' -replace '(\\*)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Initialize-StepDirectory {
+    # Orchestrator side: the step's folder inside the (Administrators-only) run
+    # directory, holding the nonce its window checks. A step that runs unelevated
+    # gets read access to the folder and write access to only the three files it
+    # writes, created here: it can add, rename or delete nothing in a tree an
+    # elevated process later deletes recursively.
+    param(
+        [Parameter(Mandatory)] [string] $StepDir,
+        [switch] $UserWritable
+    )
+
+    New-Item -ItemType Directory -Path $StepDir -Force | Out-Null
+    Assert-NotReparsePoint -Path $StepDir
+    Set-Content -LiteralPath (Join-Path $StepDir 'nonce.txt') -Value $script:Nonce -Encoding ASCII
+    if (-not $UserWritable) {
+        return
+    }
+
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath $StepDir
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $StepDir -AclObject $acl
+
+    foreach ($name in 'pid.txt', 'result.json', 'output.log') {
+        $file = Join-Path $StepDir $name
+        New-Item -ItemType File -Path $file | Out-Null
+        $fileAcl = Get-Acl -LiteralPath $file
+        $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                $user, 'Read, WriteData, AppendData, WriteAttributes', 'Allow'))
+        Set-Acl -LiteralPath $file -AclObject $fileAcl
+    }
 }
 
 function Invoke-UnelevatedStepWindow {
     # runas /trustlevel returns once the process is spawned, so wait on the step's
-    # pid.txt and result.json instead of the process handle.
+    # pid.txt and result.json instead of the process handle. Returns $true if the
+    # step ran past its time limit and was stopped.
     param(
         [Parameter(Mandatory)] [string[]] $ChildArgs,
-        [Parameter(Mandatory)] [string] $StepDir
+        [Parameter(Mandatory)] [string] $StepDir,
+        [Parameter(Mandatory)] [int] $TimeoutMinutes
     )
 
-    New-Item -ItemType Directory -Path $StepDir -Force | Out-Null
-    foreach ($name in 'pid.txt', 'result.json') {
-        Remove-Item -LiteralPath (Join-Path $StepDir $name) -Force -ErrorAction SilentlyContinue
-    }
+    $pidFile = Join-Path $StepDir 'pid.txt'
+    $resultFile = Join-Path $StepDir 'result.json'
 
+    $launched = Get-Date
     $inner = (@((Format-ProcessArgument $script:HostExe)) + $ChildArgs) -join ' '
     $runas = Start-Process -FilePath 'runas.exe' `
-        -ArgumentList @('/trustlevel:0x20000', ('"' + $inner.Replace('"', '\"') + '"')) `
+        -ArgumentList @('/trustlevel:0x20000', (Format-ProcessArgument $inner)) `
         -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
     if ($runas.ExitCode -ne 0) {
         throw "runas /trustlevel exited $($runas.ExitCode)"
     }
 
-    $pidFile = Join-Path $StepDir 'pid.txt'
-    $resultFile = Join-Path $StepDir 'result.json'
-    $deadline = (Get-Date).AddSeconds(60)
-    while (-not (Test-Path -LiteralPath $pidFile)) {
-        if ((Get-Date) -gt $deadline) {
-            throw 'unelevated step window did not start within 60s'
+    # The step writes its own pid into the empty pid.txt created for it. The file is
+    # writable by the unelevated step, so only accept the pid of a host process that
+    # started after the launch.
+    $childPid = $null
+    $deadline = $launched.AddSeconds(60)
+    while ($null -eq $childPid) {
+        if (Test-Path -LiteralPath $pidFile) {
+            try {
+                $text = Get-Content -LiteralPath $pidFile -Raw -Encoding ASCII
+                if ($text -match '^\s*(\d{1,9})\s*$') {
+                    $candidate = Get-Process -Id ([int]$Matches[1]) -ErrorAction Stop
+                    if ($candidate.Path -eq $script:HostExe -and $candidate.StartTime -ge $launched.AddSeconds(-5)) {
+                        $childPid = $candidate.Id
+                    }
+                }
+            }
+            catch {
+                Write-Verbose "pid.txt not usable yet: $($_.Exception.Message)"
+            }
         }
-        Start-Sleep -Milliseconds 500
+        if ($null -eq $childPid) {
+            if ((Get-Date) -gt $deadline) {
+                throw 'unelevated step window did not start within 60s'
+            }
+            Start-Sleep -Milliseconds 500
+        }
     }
 
-    $childPid = [int](Get-Content -LiteralPath $pidFile -Raw)
-    while (-not (Test-Path -LiteralPath $resultFile)) {
+    $timeoutAt = $launched.AddMinutes($TimeoutMinutes)
+    while ((Get-Item -LiteralPath $resultFile -Force).Length -eq 0) {
         if (-not (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) {
-            return
+            return $false
+        }
+        if ((Get-Date) -gt $timeoutAt) {
+            Invoke-ProcessTreeKill -ProcessId $childPid
+            return $true
         }
         Start-Sleep -Seconds 1
     }
     # result.json is written just before the window pauses/closes; let it exit.
-    Get-Process -Id $childPid -ErrorAction SilentlyContinue | Wait-Process -ErrorAction SilentlyContinue
+    Get-Process -Id $childPid -ErrorAction SilentlyContinue | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+    return $false
 }
 
 function Open-StepWindow {
@@ -243,7 +517,6 @@ function Open-StepWindow {
     # waiting for it, and return what Complete-StepWindow needs. The unelevated
     # path does block until its step ends, so give such a step a stage of its own.
     param(
-        [Parameter(Mandatory)] [string] $Name,
         [Parameter(Mandatory)] [ValidateScript({ $script:StepTitles.ContainsKey($_) })] [string] $Step,
         [Parameter(Mandatory)] [int] $Order,
         [Parameter(Mandatory)] [string] $Ordinal,
@@ -251,6 +524,8 @@ function Open-StepWindow {
     )
 
     $stepDir = Join-Path $script:RunDir $Step
+    $runUnelevated = $Unelevated -and $script:IsAdmin
+    $timeoutMinutes = $script:StepTimeoutMinutes[$Step]
 
     $childArgs = @(
         '-NoProfile'
@@ -262,14 +537,18 @@ function Open-StepWindow {
         $Step
         '-RunDir'
         (Format-ProcessArgument $script:RunDir)
+        '-Nonce'
+        $script:Nonce
     )
 
     $start = Get-Date
     $process = $null
+    $timedOut = $false
     $launchError = $null
     try {
-        if ($Unelevated -and $script:IsAdmin) {
-            Invoke-UnelevatedStepWindow -ChildArgs $childArgs -StepDir $stepDir
+        Initialize-StepDirectory -StepDir $stepDir -UserWritable:$runUnelevated
+        if ($runUnelevated) {
+            $timedOut = Invoke-UnelevatedStepWindow -ChildArgs $childArgs -StepDir $stepDir -TimeoutMinutes $timeoutMinutes
         }
         else {
             $process = Start-Process -FilePath $script:HostExe -ArgumentList $childArgs -PassThru -ErrorAction Stop
@@ -283,18 +562,20 @@ function Open-StepWindow {
     }
 
     return [pscustomobject]@{
-        Name        = $Name
-        Order       = $Order
-        Ordinal     = $Ordinal
-        ResultFile  = Join-Path $stepDir 'result.json'
-        Process     = $process
-        Start       = $start
-        LaunchError = $launchError
+        Name           = $script:StepTitles[$Step]
+        Order          = $Order
+        Ordinal        = $Ordinal
+        ResultFile     = Join-Path $stepDir 'result.json'
+        Process        = $process
+        Start          = $start
+        LaunchError    = $launchError
+        TimeoutMinutes = $timeoutMinutes
+        TimedOut       = $timedOut
     }
 }
 
 function Complete-StepWindow {
-    # Orchestrator side: fold the result a finished step wrote to
+    # Orchestrator side: fold the result a finished step wrote into $script:Results.
     param(
         [Parameter(Mandatory)] $Run
     )
@@ -309,29 +590,27 @@ function Complete-StepWindow {
         return
     }
 
-    $result = $null
-    if (Test-Path -LiteralPath $Run.ResultFile) {
-        try {
-            $result = Get-Content -LiteralPath $Run.ResultFile -Raw | ConvertFrom-Json
-        }
-        catch {
-            Write-Verbose "Could not parse $($Run.ResultFile): $($_.Exception.Message)"
-        }
+    if ($Run.TimedOut) {
+        $detail = "timed out after $($Run.TimeoutMinutes) min; the step window was stopped"
+        Write-Warning "$ordinal - WARN  ($duration)  $detail"
+        $script:Results.Add([pscustomobject]@{ Order = $Run.Order; Step = $Run.Name; Status = 'WARN'; Duration = $duration; Detail = $detail })
+        return
     }
 
-    if ($null -eq $result -or -not $result.PSObject.Properties['Status']) {
+    $result = Read-StepResult -Path $Run.ResultFile
+    if ($null -eq $result) {
         $exitText = if ($Run.Process) { [string]$Run.Process.ExitCode } else { 'unknown' }
-        $detail = "step window exited without a result (exit code $exitText)"
+        $detail = "step window exited without a valid result (exit code $exitText)"
         Write-Warning "$ordinal - FAILED  ($duration)  $detail"
         $script:Results.Add([pscustomobject]@{ Order = $Run.Order; Step = $Run.Name; Status = 'FAIL'; Duration = $duration; Detail = $detail })
         return
     }
 
-    if ($result.PSObject.Properties['RebootRequired'] -and $result.RebootRequired) {
+    if ($result.RebootRequired) {
         $script:RebootRequired = $true
     }
-    $status = [string]$result.Status
-    $detail = [string]$result.Detail
+    $status = $result.Status
+    $detail = $result.Detail
 
     $line = "$ordinal - $status  ($duration)  $detail"
     if ($status -eq 'OK') {
@@ -360,14 +639,20 @@ function Invoke-StepStage {
     while ($true) {
         $active = $false
         foreach ($laneState in $laneStates) {
-            if ($laneState.Run -and ($null -eq $laneState.Run.Process -or $laneState.Run.Process.HasExited)) {
-                Complete-StepWindow -Run $laneState.Run
+            $run = $laneState.Run
+            if ($run -and $null -ne $run.Process -and -not $run.Process.HasExited -and
+                ((Get-Date) - $run.Start).TotalMinutes -gt $run.TimeoutMinutes) {
+                Invoke-ProcessTreeKill -ProcessId $run.Process.Id
+                $run.TimedOut = $true
+            }
+            if ($run -and ($null -eq $run.Process -or $run.TimedOut -or $run.Process.HasExited)) {
+                Complete-StepWindow -Run $run
                 $laneState.Run = $null
             }
             if (-not $laneState.Run -and $laneState.Pending.Count -gt 0) {
                 $planned = $laneState.Pending.Dequeue()
                 $script:StepsStarted++
-                $ordinal = '[{0}/{1}] {2}' -f $script:StepsStarted, $script:StepCount, $planned.Name
+                $ordinal = '[{0}/{1}] {2}' -f $script:StepsStarted, $script:StepCount, $script:StepTitles[$planned.Step]
                 Write-Output "$ordinal - running in a separate window..."
                 $laneState.Run = Open-StepWindow @planned -Order $script:StepsStarted -Ordinal $ordinal
             }
@@ -414,8 +699,10 @@ function Invoke-MaintenanceStep {
     $title = $script:StepTitles[$Step]
     Disable-ConsoleQuickEdit
 
+    # The orchestrator created the step folder (and its nonce); do not follow a link there.
     $stepDir = Join-Path $RunDir $Step
-    New-Item -ItemType Directory -Path $stepDir -Force | Out-Null
+    Assert-NotReparsePoint -Path $stepDir
+    # Written in place: an unelevated step may modify only the files made for it.
     Set-Content -LiteralPath (Join-Path $stepDir 'pid.txt') -Value $PID -Encoding ASCII
 
     try {
@@ -515,13 +802,17 @@ function Invoke-RunRetention {
     )
 
     $runs = @(
-        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction Stop |
             Where-Object { $_.Name -match '^\d{8}_\d{6}$' } |
             Sort-Object -Property Name -Descending
     )
     foreach ($oldRun in @($runs | Select-Object -Skip $Keep)) {
+        if ($oldRun.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+            Write-Warning "Not deleting $($oldRun.FullName): it is a reparse point."
+            continue
+        }
         try {
-            Remove-Item -LiteralPath $oldRun.FullName -Recurse -Force -ErrorAction Stop
+            Invoke-DirectoryRemoval -Path $oldRun.FullName
         }
         catch {
             Write-Warning "Could not delete old run directory $($oldRun.FullName): $($_.Exception.Message)"
@@ -530,20 +821,15 @@ function Invoke-RunRetention {
 }
 
 function Test-PendingReboot {
-    try {
-        return [bool](Get-WURebootStatus -Silent -ErrorAction Stop)
-    }
-    catch {
-        foreach ($key in @(
-                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-            )) {
-            if (Test-Path -LiteralPath $key) {
-                return $true
-            }
+    foreach ($key in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+        )) {
+        if (Test-Path -LiteralPath $key) {
+            return $true
         }
-        return $false
     }
+    return $false
 }
 
 function Get-PropertyValue {
@@ -630,59 +916,69 @@ function Get-FixedVolumeSpace {
     return $space
 }
 
-function Get-VolumeDiskHealth {
-    # $null when unknown (e.g. Storage Spaces); callers treat that as "go ahead".
+function Get-VolumeDiskInfo {
+    # One partition/disk lookup per volume. Health and MediaType are $null when
+    # unknown (e.g. Storage Spaces); callers treat unknown health as "go ahead".
     param(
         [Parameter(Mandatory)] [string] $DriveLetter
     )
 
+    $health = $null
+    $mediaType = $null
     try {
         $disk = Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop |
             Get-Disk -ErrorAction Stop |
             Select-Object -First 1
         if ($disk) {
-            return [string]$disk.HealthStatus
-        }
-    }
-    catch {
-        Write-Verbose "Could not determine disk health for ${DriveLetter}: $($_.Exception.Message)"
-    }
-    return $null
-}
-
-function Get-VolumeMediaType {
-    param(
-        [Parameter(Mandatory)] [string] $DriveLetter
-    )
-
-    try {
-        $disk = Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop |
-            Get-Disk -ErrorAction Stop |
-            Select-Object -First 1
-        if ($disk) {
+            $health = [string]$disk.HealthStatus
             $physical = Get-PhysicalDisk -ErrorAction Stop |
                 Where-Object { [string]$_.DeviceId -eq [string]$disk.Number } |
                 Select-Object -First 1
             if ($physical) {
-                return [string]$physical.MediaType
+                $mediaType = [string]$physical.MediaType
             }
         }
     }
     catch {
-        Write-Verbose "Could not determine media type for ${DriveLetter}: $($_.Exception.Message)"
+        Write-Verbose "Could not determine the disk of ${DriveLetter}: $($_.Exception.Message)"
     }
-    return $null
+    return [pscustomobject]@{ Health = $health; MediaType = $mediaType }
 }
 
 function Get-WslInventory {
+    # Distros registered for the current user. Registry read errors are warned
+    # about and added to $ReadErrors so the caller can report them.
+    param(
+        [System.Collections.Generic.List[string]] $ReadErrors
+    )
+
     $root = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
     if (-not (Test-Path -LiteralPath $root)) {
         return @()
     }
 
     $found = [System.Collections.Generic.List[psobject]]::new()
-    foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
-        $item = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+    try {
+        $keys = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop)
+    }
+    catch {
+        Write-Warning "Could not read the WSL registry key ${root}: $($_.Exception.Message)"
+        if ($null -ne $ReadErrors) {
+            $ReadErrors.Add("WSL registry key unreadable ($($_.Exception.Message))")
+        }
+        return @()
+    }
+    foreach ($key in $keys) {
+        try {
+            $item = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Could not read WSL registry entry $($key.PSChildName): $($_.Exception.Message)"
+            if ($null -ne $ReadErrors) {
+                $ReadErrors.Add("WSL registry entry $($key.PSChildName) unreadable")
+            }
+            continue
+        }
         $name = Get-PropertyValue -InputObject $item -Name 'DistributionName'
         $base = Get-PropertyValue -InputObject $item -Name 'BasePath'
         if (-not $name -or -not $base) {
@@ -771,7 +1067,7 @@ function Get-MaintenancePlan {
     elseif ($wslPresent) {
         $other.Add('WSL disk compaction will be skipped: the Hyper-V PowerShell module (Optimize-VHD) is not installed.')
     }
-    $destructive.Add('Disk Cleanup on every fixed drive: empties the Recycle Bin and deletes temp files, error reports, thumbnails, Delivery Optimization and Windows Update leftovers. Not touched: the Downloads folder, previous Windows installation(s), device driver packages and Windows ESD files.')
+    $destructive.Add('Disk Cleanup on every fixed drive: empties the Recycle Bin and deletes temp files, thumbnails, Delivery Optimization and Windows Update leftovers. Not touched: the Downloads folder, previous Windows installation(s), device driver packages, Windows ESD files, crash dumps, Windows error reports and language packs.')
     $destructive.Add('DISM component store cleanup: removes superseded Windows component versions to free WinSxS space; they cannot be restored afterwards. Skipped if the system file repair step fails.')
     $destructive.Add('Microsoft Defender: threats still active after the quick scan are quarantined or removed (Remove-MpThreat; Defender picks the action), which can delete the affected files.')
     $disruptive.Add('Driver updates: may replace graphics / network / storage drivers - the screen or network can drop briefly and a faulty driver can misbehave (a restore point is created first).')
@@ -787,7 +1083,6 @@ function Get-MaintenancePlan {
         Destructive = $destructive.ToArray()
         Disruptive  = $disruptive.ToArray()
         Other       = $other.ToArray()
-        Count       = $destructive.Count + $disruptive.Count + $other.Count
     }
 }
 
@@ -871,12 +1166,16 @@ function Invoke-RestorePoint {
     # Checkpoint-Computer). Windows silently declines in some cases, so look for the point afterwards.
     $description = 'windows_maintenance {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm')
     try {
-        Invoke-CimMethod -Namespace 'root/default' -ClassName 'SystemRestore' -MethodName 'CreateRestorePoint' `
+        $created = Invoke-CimMethod -Namespace 'root/default' -ClassName 'SystemRestore' -MethodName 'CreateRestorePoint' `
             -Arguments @{ Description = $description; RestorePointType = [uint32]12; EventType = [uint32]100 } `
-            -ErrorAction Stop | Out-Null
+            -ErrorAction Stop
     }
     catch {
         Write-Warning "Restore point not created: $($_.Exception.Message)"
+        return
+    }
+    if ($created.ReturnValue -ne 0) {
+        Write-Warning "Restore point not created: CreateRestorePoint returned $($created.ReturnValue). Continuing without a fresh one."
         return
     }
 
@@ -892,32 +1191,34 @@ function Invoke-RestorePoint {
 }
 
 function Initialize-PSWindowsUpdate {
-    # Loads the PSWindowsUpdate module, installing it from the PowerShell
-    # Gallery (CurrentUser scope) on first use.
-    if (Get-Module -ListAvailable -Name PSWindowsUpdate) {
-        Import-Module -Name PSWindowsUpdate -Force
-        return
+    # Loads PSWindowsUpdate 2.2.1.5. The step runs elevated, so the module is
+    # installed for all users (a user-writable module path would be code run as
+    # Administrator) and imported by its manifest path under Program Files.
+    $version = [version]'2.2.1.5'
+    $manifest = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "WindowsPowerShell\Modules\PSWindowsUpdate\$version\PSWindowsUpdate.psd1"
+
+    if (-not (Test-Path -LiteralPath $manifest)) {
+        Write-Output "PSWindowsUpdate $version not present; installing it for all users from the PowerShell Gallery..."
+
+        # Older Windows 10 builds still negotiate TLS 1.0/1.1 by default and the
+        # Gallery refuses those - force at least TLS 1.2 for this session.
+        try {
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        catch {
+            Write-Verbose "Could not raise SecurityProtocol to TLS 1.2: $($_.Exception.Message)"
+        }
+
+        $nuget = Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue
+        if (-not $nuget -or $nuget.Version -lt [version]'2.8.5.201') {
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope AllUsers | Out-Null
+        }
+
+        Install-Module -Name PSWindowsUpdate -RequiredVersion $version -Scope AllUsers -Force -AllowClobber -Repository PSGallery
     }
 
-    Write-Output 'PSWindowsUpdate module not present; installing from the PowerShell Gallery (CurrentUser scope)...'
-
-    # Older Windows 10 builds still negotiate TLS 1.0/1.1 by default and the
-    # Gallery refuses those - force at least TLS 1.2 for this session.
-    try {
-        [Net.ServicePointManager]::SecurityProtocol =
-            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    }
-    catch {
-        Write-Verbose "Could not raise SecurityProtocol to TLS 1.2: $($_.Exception.Message)"
-    }
-
-    $nuget = Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue
-    if (-not $nuget -or $nuget.Version -lt [version]'2.8.5.201') {
-        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
-    }
-
-    Install-Module -Name PSWindowsUpdate -Scope CurrentUser -Force -AllowClobber -Repository PSGallery
-    Import-Module -Name PSWindowsUpdate -Force
+    Import-Module -Name $manifest -Force
 }
 
 function Initialize-MicrosoftUpdateService {
@@ -939,6 +1240,65 @@ function Initialize-MicrosoftUpdateService {
     catch {
         Write-Warning "Microsoft Update service unavailable ($($_.Exception.Message)); continuing with Windows Update only."
         return $false
+    }
+}
+
+function Resolve-UpdateOutcome {
+    # Counts updates by each one's final result (Result / ResultCode from
+    # PSWindowsUpdate, or the installed flag in Status), not by how many rows were
+    # returned: -Install emits one row per update per stage (Accepted, Downloaded,
+    # Installed or Failed), so only the last row of each update counts.
+    # All failed: FAIL. Some failed or not installed: WARN.
+    param(
+        [AllowEmptyCollection()] [object[]] $Applied,
+        [Parameter(Mandatory)] [string] $Noun
+    )
+
+    $installed = 0
+    $failed = [System.Collections.Generic.List[string]]::new()
+    $notInstalled = [System.Collections.Generic.List[string]]::new()
+    $latest = [ordered]@{}
+    foreach ($row in @($Applied | Where-Object { $_.PSObject.Properties['Title'] })) {
+        $key = [string](Get-PropertyValue -InputObject $row -Name 'KB')
+        if ($key -eq '') {
+            $key = [string](Get-PropertyValue -InputObject $row -Name 'Title')
+        }
+        $latest[$key] = $row
+    }
+    foreach ($update in $latest.Values) {
+        $result = [string](Get-PropertyValue -InputObject $update -Name 'Result')
+        $code = [string](Get-PropertyValue -InputObject $update -Name 'ResultCode')
+        $flags = [string](Get-PropertyValue -InputObject $update -Name 'Status')
+        $title = [string](Get-PropertyValue -InputObject $update -Name 'Title')
+        if ($result -match 'Fail|Abort|Error' -or @('3', '4', '5') -contains $code) {
+            $failed.Add($title)
+        }
+        elseif ($result -match 'Installed' -or $code -eq '2' -or ($result -eq '' -and $code -eq '' -and $flags -match '^.I')) {
+            $installed++
+        }
+        else {
+            $notInstalled.Add($title)
+        }
+    }
+
+    $detail = "$installed $Noun(s) installed"
+    if ($failed.Count -gt 0) {
+        $detail += "; $($failed.Count) failed: $($failed -join ', ')"
+    }
+    if ($notInstalled.Count -gt 0) {
+        $detail += "; $($notInstalled.Count) not installed: $($notInstalled -join ', ')"
+    }
+    if (Test-PendingReboot) {
+        $script:RebootRequired = $true
+        $detail += '; REBOOT REQUIRED'
+    }
+    $script:StepDetail = $detail
+
+    if ($failed.Count -gt 0 -and $installed -eq 0) {
+        throw $detail
+    }
+    if ($failed.Count -gt 0 -or $notInstalled.Count -gt 0) {
+        $script:StepStatus = 'WARN'
     }
 }
 
@@ -964,7 +1324,7 @@ function Invoke-WindowsUpdate {
 
     if ($applied.Count -gt 0) {
         $applied |
-            Select-Object -Property Status, KB, Size, Title |
+            Select-Object -Property Status, Result, KB, Size, Title |
             Format-Table -AutoSize |
             Out-String |
             Write-Output
@@ -972,13 +1332,7 @@ function Invoke-WindowsUpdate {
     else {
         Write-Output 'No applicable updates.'
     }
-
-    if (Test-PendingReboot) {
-        $script:RebootRequired = $true
-        $script:StepDetail = "$($applied.Count) update(s) applied; REBOOT REQUIRED"
-        return
-    }
-    $script:StepDetail = "$($applied.Count) update(s) applied"
+    Resolve-UpdateOutcome -Applied $applied -Noun 'update'
 }
 
 function Invoke-DriverUpdate {
@@ -991,7 +1345,7 @@ function Invoke-DriverUpdate {
 
     if ($applied.Count -gt 0) {
         $applied |
-            Select-Object -Property Status, KB, Size, Title |
+            Select-Object -Property Status, Result, KB, Size, Title |
             Format-Table -AutoSize |
             Out-String |
             Write-Output
@@ -999,30 +1353,25 @@ function Invoke-DriverUpdate {
     else {
         Write-Output 'No applicable driver updates.'
     }
-
-    if (Test-PendingReboot) {
-        $script:RebootRequired = $true
-        $script:StepDetail = "$($applied.Count) driver update(s) applied; REBOOT REQUIRED"
-        return
-    }
-    $script:StepDetail = "$($applied.Count) driver update(s) applied"
+    Resolve-UpdateOutcome -Applied $applied -Noun 'driver update'
 }
 
 function Resolve-Winget {
-    # Full path of winget.exe, from PATH or the App Installer package folder;
-    # $null when winget is not installed.
-    $command = Get-Command -Name winget.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) {
-        return $command.Source
+    # Full path of winget.exe, or $null when winget is not installed. Elevated, only the
+    # App Installer package under Program Files is used: the PATH alias lives in the
+    # user-writable %LOCALAPPDATA%\Microsoft\WindowsApps.
+    if (-not $script:IsAdmin) {
+        $command = Get-Command -Name winget.exe -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($command) {
+            return $command.Source
+        }
     }
 
-    # An elevated session sometimes can't see the WindowsApps execution alias;
-    # fall back to the versioned App Installer package folder.
     try {
-        $package = Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'WindowsApps') `
+        $package = Get-ChildItem -LiteralPath (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsApps') `
             -Filter 'Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe' -Directory -ErrorAction Stop |
-            Sort-Object -Property Name -Descending |
+            Sort-Object -Property { [version](($_.Name -split '_')[1]) } -Descending |
             Select-Object -First 1
         if ($package) {
             $exe = Join-Path $package.FullName 'winget.exe'
@@ -1037,66 +1386,116 @@ function Resolve-Winget {
     return $null
 }
 
-function Test-WslRunning {
-    # True if a WSL distribution is currently running.
+function Get-WslRunningDistro {
+    # Names of the running WSL distributions, from "wsl --list --running --quiet"
+    # and its exit code (no wsl.exe message text is parsed). wsl.exe writes UTF-16LE.
     $wsl = Get-Command -Name wsl.exe -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if (-not $wsl) {
-        return $false
+        return @()
     }
 
-    # The WSL2 utility VM process is present only while a distro is up - a
-    # locale-independent signal that does not depend on parsing wsl.exe output.
-    if (Get-Process -Name 'vmmemWSL' -ErrorAction SilentlyContinue) {
-        return $true
-    }
-
-    # wsl.exe defaults to UTF-16LE output; WSL_UTF8=1 makes --list emit UTF-8.
-    $previous = [Environment]::GetEnvironmentVariable('WSL_UTF8')
-    $env:WSL_UTF8 = '1'
+    $previousEncoding = [Console]::OutputEncoding
     try {
+        [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
         $listed = & $wsl.Source --list --running --quiet 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            return $false
-        }
+        $code = $LASTEXITCODE
     }
     catch {
         Write-Verbose "Could not list running WSL distributions: $($_.Exception.Message)"
-        return $false
+        return @()
     }
     finally {
-        if ($null -eq $previous) {
-            Remove-Item -LiteralPath Env:WSL_UTF8 -ErrorAction SilentlyContinue
-        }
-        else {
-            $env:WSL_UTF8 = $previous
-        }
+        [Console]::OutputEncoding = $previousEncoding
+    }
+    if ($code -ne 0) {
+        return @()
     }
 
-    $text = (($listed -join "`n") -replace "`0", '').Trim()
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        return $false
+    $names = @(
+        foreach ($line in @($listed)) {
+            $name = ([string]$line -replace "`0", '').Trim()
+            if ($name -ne '') {
+                $name
+            }
+        }
+    )
+    return $names
+}
+
+function Test-WslRunning {
+    # True if a WSL distribution is currently running.
+    # The WSL2 utility VM process is present only while a distro is up - a
+    # locale-independent signal that does not depend on wsl.exe output.
+    if (Get-Process -Name 'vmmemWSL' -ErrorAction SilentlyContinue) {
+        return $true
     }
-    # Older builds ignore --quiet and print a "no running distributions" notice.
-    return ($text -notmatch 'no running|no distributions')
+    return (@(Get-WslRunningDistro).Count -gt 0)
 }
 
 function Add-WingetPin {
-    # Pins a package so "upgrade --all" skips it (winget has no --exclude); true only if this call created the pin.
+    # Pins a package so "upgrade --all" skips it (winget has no --exclude).
+    # Returns 'Added' (this call created the pin), 'Existing' (already pinned, left
+    # alone) or 'Failed'.
     param(
         [Parameter(Mandatory)] [string] $Winget,
         [Parameter(Mandatory)] [string] $Id
     )
+
     $pins = & $Winget pin list --id $Id --exact --accept-source-agreements --disable-interactivity 2>$null
-    if (($pins -join "`n") -match [regex]::Escape($Id)) {
-        return $false
+    $listCode = $LASTEXITCODE
+    if ($listCode -eq 0 -and ($pins -join "`n") -match [regex]::Escape($Id)) {
+        return 'Existing'
     }
+    if ($listCode -ne 0) {
+        # Cannot tell whether a pin exists; try to add one. If it already existed the
+        # add fails and the package is reported as unpinned (the safe direction).
+        Write-Verbose "winget pin list exited $listCode for $Id"
+    }
+
     & $Winget pin add --id $Id --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        return 'Added'
+    }
+    return 'Failed'
+}
+
+function Invoke-WingetUnpin {
+    param(
+        [Parameter(Mandatory)] [string] $Winget,
+        [Parameter(Mandatory)] [string] $Id
+    )
+
+    & $Winget pin remove --id $Id --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
     return ($LASTEXITCODE -eq 0)
 }
 
+function Get-WingetPinRecordPath {
+    # Where a pass records the pins it added, to clean up after a killed run. The user pass
+    # may run unelevated, so it uses the user's profile; the system pass uses ProgramData.
+    param(
+        [Parameter(Mandatory)] [ValidateSet('User', 'System')] [string] $Scope
+    )
+
+    $root = if ($Scope -eq 'System') { [Environment]::GetFolderPath('CommonApplicationData') } else { $env:LOCALAPPDATA }
+    return Join-Path $root "windows_maintenance\winget_pins_$($Scope.ToLowerInvariant()).txt"
+}
+
+function Get-WingetPinRecord {
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return @()
+    }
+    return @(Get-Content -LiteralPath $Path -Encoding ASCII | Where-Object { $_ -match '^\w[\w.+-]*$' })
+}
+
 function Get-WingetIgnoreList {
-    # One winget package Id per line of winget_ignore.txt next to this script; "#" comments and blanks ignored.
+    # One winget package Id per line of winget_ignore.txt next to this script. Blank lines,
+    # whole-line "#" comments and trailing " # comment" text are ignored; a line that is
+    # not a valid Id is warned about and skipped.
     param(
         [Parameter(Mandatory)] [string] $Path
     )
@@ -1106,13 +1505,19 @@ function Get-WingetIgnoreList {
     }
 
     $ids = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in Get-Content -LiteralPath $Path) {
-        $trimmed = $line.Trim()
-        if ($trimmed -eq '' -or $trimmed.StartsWith('#')) {
+    $lineNumber = 0
+    foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        $lineNumber++
+        $text = ($line -replace '\s+#.*$', '').Trim()
+        if ($text -eq '' -or $text.StartsWith('#')) {
             continue
         }
-        if ($ids -notcontains $trimmed) {
-            $ids.Add($trimmed)
+        if ($text -notmatch '^\w[\w.+-]*$') {
+            Write-Warning "${Path} line ${lineNumber} ignored: '$text' is not a valid winget package Id."
+            continue
+        }
+        if ($ids -notcontains $text) {
+            $ids.Add($text)
         }
     }
     return $ids.ToArray()
@@ -1157,38 +1562,81 @@ function Invoke-WingetUpgrade {
         Write-Output "WSL is running and a WSL shutdown was approved for this run - Microsoft.WSL is not held back."
     }
 
-    # Ignored packages are pinned for the run; pins that already existed stay.
+    # An earlier run killed before it could unpin leaves its temporary pins behind.
+    $pinRecord = Get-WingetPinRecordPath -Scope $Scope
+    $leftoverPins = [System.Collections.Generic.List[string]]::new()
+    foreach ($id in @(Get-WingetPinRecord -Path $pinRecord)) {
+        Write-Output "Removing the temporary pin an earlier run left behind: $id"
+        if (-not (Invoke-WingetUnpin -Winget $winget -Id $id)) {
+            Write-Warning "Could not remove the leftover pin for $id; remove it with: winget pin remove --id $id"
+            $leftoverPins.Add($id)
+        }
+    }
+    if ($leftoverPins.Count -gt 0) {
+        Set-Content -LiteralPath $pinRecord -Value $leftoverPins -Encoding ASCII
+    }
+    elseif (Test-Path -LiteralPath $pinRecord) {
+        Remove-Item -LiteralPath $pinRecord -Force
+    }
+
+    # Ignored packages are pinned for the run; pins that already existed stay. If one
+    # cannot be pinned, upgrade --all is skipped so it is never upgraded.
     $addedPins = [System.Collections.Generic.List[string]]::new()
-    if ($configIgnoreList.Count -gt 0) {
-        Write-Output "Skipping configured package(s) ($ignoreFile): $($configIgnoreList -join ', ')"
-        foreach ($id in $configIgnoreList) {
-            if (Add-WingetPin -Winget $winget -Id $id) {
-                $addedPins.Add($id)
+    $unpinned = [System.Collections.Generic.List[string]]::new()
+    $wingetOutput = $null
+    $code = 0
+    try {
+        if ($configIgnoreList.Count -gt 0) {
+            Write-Output "Skipping configured package(s) ($ignoreFile): $($configIgnoreList -join ', ')"
+            New-Item -ItemType Directory -Path (Split-Path -Path $pinRecord -Parent) -Force | Out-Null
+            foreach ($id in $configIgnoreList) {
+                switch (Add-WingetPin -Winget $winget -Id $id) {
+                    'Added' {
+                        Add-Content -LiteralPath $pinRecord -Value $id -Encoding ASCII
+                        $addedPins.Add($id)
+                    }
+                    'Failed' { $unpinned.Add($id) }
+                }
             }
+        }
+
+        if ($unpinned.Count -eq 0) {
+            Write-Output "$winget $($wingetArgs -join ' ')"
+            # Tee so the output still shows in the window / transcript while we keep a
+            # copy to count per-package failures from.
+            & $winget @wingetArgs | Tee-Object -Variable wingetOutput
+            $code = $LASTEXITCODE
+        }
+    }
+    finally {
+        $stillPinned = [System.Collections.Generic.List[string]]::new($leftoverPins)
+        foreach ($id in $addedPins) {
+            if (-not (Invoke-WingetUnpin -Winget $winget -Id $id)) {
+                Write-Warning "Could not remove the temporary pin for $id; remove it with: winget pin remove --id $id"
+                $stillPinned.Add($id)
+            }
+        }
+        if ($stillPinned.Count -gt 0) {
+            Set-Content -LiteralPath $pinRecord -Value $stillPinned -Encoding ASCII
+        }
+        elseif (Test-Path -LiteralPath $pinRecord) {
+            Remove-Item -LiteralPath $pinRecord -Force
         }
     }
 
-    Write-Output "$winget $($wingetArgs -join ' ')"
-    # Tee so the output still shows in the window / transcript while we keep a
-    # copy to count per-package failures from.
-    $wingetOutput = $null
-    try {
-        & $winget @wingetArgs | Tee-Object -Variable wingetOutput
-        $code = $LASTEXITCODE
-    }
-    finally {
-        foreach ($id in $addedPins) {
-            & $winget pin remove --id $id --exact --accept-source-agreements --disable-interactivity 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Could not remove the temporary pin for $id; remove it with: winget pin remove --id $id"
-            }
-        }
+    if ($unpinned.Count -gt 0) {
+        $script:StepStatus = 'WARN'
+        $script:StepDetail = "could not pin $($unpinned -join ', ') (see $ignoreFile); skipped upgrade --all so they are not upgraded"
+        Write-Warning $script:StepDetail
+        return
     }
 
     # 0x8A15002B: nothing to upgrade. 0x8A15005F: a package needs an install
-    # location, and winget stops before upgrading anything.
+    # location, and winget stops before upgrading anything. 0x8A15002C: upgrade --all
+    # attempted every package and at least one failed.
     $noApplicableUpgrades = -1978335189
     $installLocationRequired = -1978335137
+    $updateAllHasFailure = -1978335188
     if ($code -eq 0) {
         $script:StepDetail = "winget upgrades applied"
         return
@@ -1201,23 +1649,29 @@ function Invoke-WingetUpgrade {
         throw "winget upgraded nothing: a package needs an install location (named above). Add its Id to $ignoreFile."
     }
 
-    # winget attempts every package, so count per-package installer failures and record WARN.
+    # winget attempts every package. The user pass cannot upgrade machine-wide installs
+    # (0x80070005 / 2147942405, 0x80073D28 / 2147958056); the system pass does, so those
+    # are not failures here. The count comes from winget's English "installer failed" lines
+    # when present; the verdict rests on the exit codes.
     $failures = @($wingetOutput | Where-Object { "$_" -match 'installer failed with exit code' })
-    # The user pass cannot upgrade machine-wide installs (0x80070005 / 2147942405, 0x80073D28);
-    # the system pass does, so they are not failures here.
     $needsAdmin = @()
     if ($Scope -eq 'User') {
-        $needsAdmin = @($failures | Where-Object { "$_" -match 'exit code:\s*(2147942405|0x80070005|0x80073d28)\b' })
+        $needsAdmin = @($wingetOutput | Where-Object { "$_" -match '\b(2147942405|0x80070005|2147958056|0x80073d28)\b' })
     }
-    $failedCount = $failures.Count - $needsAdmin.Count
-    $adminNote = if ($needsAdmin.Count -gt 0) { "; $($needsAdmin.Count) need Administrator, left for the system pass" } else { '' }
-    if ($failedCount -gt 0) {
+    if ($code -eq $updateAllHasFailure -or $failures.Count -gt 0) {
+        $failedCount = [math]::Max(0, $failures.Count - $needsAdmin.Count)
+        $adminNote = if ($needsAdmin.Count -gt 0) { "; $($needsAdmin.Count) need Administrator, left for the system pass" } else { '' }
+        if ($failures.Count -gt 0 -and $failedCount -eq 0) {
+            $script:StepDetail = "winget upgrades applied$adminNote"
+            return
+        }
         $script:StepStatus = 'WARN'
-        $script:StepDetail = "$failedCount package upgrade(s) failed; the rest were attempted$adminNote"
-        return
-    }
-    if ($needsAdmin.Count -gt 0) {
-        $script:StepDetail = "winget upgrades applied$adminNote"
+        if ($failures.Count -gt 0) {
+            $script:StepDetail = "$failedCount package upgrade(s) failed; the rest were attempted$adminNote"
+        }
+        else {
+            $script:StepDetail = "one or more package upgrades failed (see the winget output above); the rest were attempted$adminNote"
+        }
         return
     }
 
@@ -1272,6 +1726,8 @@ function Get-SfcOutcome {
         }
     }
 
+    # "Repairing N components" is logged before a repair is attempted, so it does
+    # not outweigh a "Cannot repair".
     if ($unrepairable) {
         return 'Unrepairable'
     }
@@ -1340,7 +1796,9 @@ function Invoke-IntegrityRepair {
     $sfcStart = Get-Date
     & $sfc /scannow
     $sfcCode = $LASTEXITCODE
-    switch (Get-SfcOutcome -Since $sfcStart) {
+    # CBS.log stamps are whole seconds, so a line from the first second of the run
+    # would otherwise compare as older than $sfcStart.
+    switch (Get-SfcOutcome -Since $sfcStart.AddSeconds(-2)) {
         'Clean' { $notes.Add('sfc found no integrity violations') }
         'Repaired' { $notes.Add('sfc repaired corrupt files') }
         'Unrepairable' { $problems.Add('sfc found corrupt files it could not repair (details in CBS.log)') }
@@ -1364,19 +1822,13 @@ function Test-ComponentStoreVerified {
         [Parameter(Mandatory)] [string] $RunDir
     )
 
-    try {
-        $result = Get-Content -LiteralPath (Join-Path $RunDir 'Integrity\result.json') -Raw -ErrorAction Stop |
-            ConvertFrom-Json
-    }
-    catch {
-        Write-Verbose "Could not read the integrity result: $($_.Exception.Message)"
-        return $false
-    }
-    return (@('OK', 'WARN') -contains [string](Get-PropertyValue -InputObject $result -Name 'Status'))
+    $result = Read-StepResult -Path (Join-Path $RunDir 'Integrity\result.json')
+    return ($null -ne $result -and @('OK', 'WARN') -contains $result.Status)
 }
 
 function Invoke-DiskCleanup {
-    # cleanmgr /sagerun with the unsafe handlers disabled, then DISM WinSxS cleanup, only when the store is healthy.
+    # cleanmgr /sagerun with the handlers that remove things worth keeping disabled, then DISM
+    # WinSxS cleanup, only when the store is healthy.
     param(
         [Parameter(Mandatory)] [int] $SagerunProfile,
         [Parameter(Mandatory)] [string] $RunDir
@@ -1384,20 +1836,25 @@ function Invoke-DiskCleanup {
 
     $storeVerified = Test-ComponentStoreVerified -RunDir $RunDir
     $ran = [System.Collections.Generic.List[string]]::new()
-    $spaceBefore = Get-FixedVolumeSpace
+    $cleanWarnings = [System.Collections.Generic.List[string]]::new()
 
     $cleanmgr = Join-Path $env:SystemRoot 'System32\cleanmgr.exe'
     if (-not (Test-Path -LiteralPath $cleanmgr)) {
         Write-Warning 'cleanmgr.exe not present (optional Feature on Server SKUs); skipping the /sagerun pass.'
     }
     else {
-        # Handlers left disabled, as in the Disk Cleanup UI; each removes something you may want to
-        # keep. Matched loosely on purpose: a differently named key on some build must still be excluded.
+        # Handlers left disabled: each removes something you may want to keep. Every other
+        # handler is enabled. Matched loosely on purpose: a differently named key on some
+        # build must still be excluded.
         $excluded = @(
             '^Downloads'              # DownloadsFolder: empties %USERPROFILE%\Downloads
             'Previous Installation'   # Windows.old - the OS rollback
             'Device Driver Package'   # old driver versions - driver rollback
             'Windows ESD'             # source for a local "Reset this PC"
+            'Memory Dump'             # system error memory dump / minidump files - crash analysis
+            'System error'            # same, under the other handler name
+            'Windows Error Report'    # reports support may ask for
+            'Language Pack'           # installed display languages
         )
         if (-not $storeVerified) {
             $excluded += '^Update Cleanup'    # Windows Update Cleanup: old component versions
@@ -1407,29 +1864,53 @@ function Invoke-DiskCleanup {
         $caches = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
         $handlers = @(Get-ChildItem -LiteralPath $caches -ErrorAction Stop)
         $kept = [System.Collections.Generic.List[string]]::new()
-        foreach ($handler in $handlers) {
-            # 2 = enabled for this profile, 0 = disabled.
-            $value = 2
-            foreach ($pattern in $excluded) {
-                if ($handler.PSChildName -match $pattern) {
-                    $value = 0
-                    $kept.Add($handler.PSChildName)
-                    break
+        try {
+            foreach ($handler in $handlers) {
+                # 2 = enabled for this profile, 0 = disabled.
+                $value = 2
+                foreach ($pattern in $excluded) {
+                    if ($handler.PSChildName -match $pattern) {
+                        $value = 0
+                        $kept.Add($handler.PSChildName)
+                        break
+                    }
+                }
+                New-ItemProperty -LiteralPath $handler.PSPath -Name $flag -PropertyType DWord `
+                    -Value $value -Force | Out-Null
+            }
+            Write-Output "Configured $($handlers.Count) cleanup handler(s) for /sagerun:$SagerunProfile; left disabled: $($kept -join ', ')."
+
+            # /sagerun can hand work to child processes and return early, so wait for
+            # the process we start and then for any lingering cleanmgr / dismhost.
+            # standards-exception: PS-21 cleanmgr's exit code says nothing about the
+            # result (it hands work to child processes); completion is detected by
+            # waiting on those processes instead.
+            $cleanmgrProcess = Start-Process -FilePath $cleanmgr -ArgumentList "/sagerun:$SagerunProfile" -PassThru
+            if (-not $cleanmgrProcess.WaitForExit(3600000)) {
+                Write-Warning 'cleanmgr did not finish within 60 minutes; stopping it.'
+                $cleanWarnings.Add('cleanmgr timed out after 60 min and was stopped')
+                try {
+                    $cleanmgrProcess.Kill()
+                }
+                catch {
+                    Write-Verbose "Could not stop cleanmgr: $($_.Exception.Message)"
                 }
             }
-            New-ItemProperty -LiteralPath $handler.PSPath -Name $flag -PropertyType DWord `
-                -Value $value -Force | Out-Null
+            Get-Process -Name 'cleanmgr', 'dismhost' -ErrorAction SilentlyContinue |
+                Wait-Process -Timeout 1800 -ErrorAction SilentlyContinue
+            $lingering = @(Get-Process -Name 'cleanmgr', 'dismhost' -ErrorAction SilentlyContinue)
+            if ($lingering.Count -gt 0) {
+                $lingeringNames = ($lingering | ForEach-Object { $_.ProcessName } | Sort-Object -Unique) -join ', '
+                Write-Warning "Still running after the wait: $lingeringNames."
+                $cleanWarnings.Add("$lingeringNames still running after the wait")
+            }
         }
-        Write-Output "Configured $($handlers.Count) cleanup handler(s) for /sagerun:$SagerunProfile; left disabled: $($kept -join ', ')."
-
-        # /sagerun can hand work to child processes and return early, so wait for
-        # the process we start and then for any lingering cleanmgr / dismhost.
-        # standards-exception: PS-21 cleanmgr's exit code says nothing about the
-        # result (it hands work to child processes); completion is detected by
-        # waiting on those processes instead.
-        Start-Process -FilePath $cleanmgr -ArgumentList "/sagerun:$SagerunProfile" -Wait
-        Get-Process -Name 'cleanmgr', 'dismhost' -ErrorAction SilentlyContinue |
-            Wait-Process -Timeout 1800 -ErrorAction SilentlyContinue
+        finally {
+            # Leave no StateFlags profile behind in the registry (absent values are fine).
+            foreach ($handler in $handlers) {
+                Remove-ItemProperty -LiteralPath $handler.PSPath -Name $flag -ErrorAction SilentlyContinue
+            }
+        }
         $ran.Add("cleanmgr /sagerun:$SagerunProfile")
     }
 
@@ -1456,27 +1937,16 @@ function Invoke-DiskCleanup {
         }
     }
 
-    $spaceAfter = Get-FixedVolumeSpace
-    $changes = [System.Collections.Generic.List[string]]::new()
-    foreach ($letter in ($spaceBefore.Keys | Sort-Object)) {
-        if (-not $spaceAfter.ContainsKey($letter)) {
-            continue
-        }
-        $delta = $spaceAfter[$letter].Free - $spaceBefore[$letter].Free
-        $sign = if ($delta -ge 0) { '+' } else { '' }
-        $changes.Add(('{0}: {1}{2}' -f $letter, $sign, (Format-ByteSize $delta)))
+    if ($cleanWarnings.Count -gt 0) {
+        $script:StepStatus = 'WARN'
+        $ran.AddRange($cleanWarnings)
     }
-    if ($changes.Count -gt 0) {
-        Write-Output "Free space change: $($changes -join ', ')"
-        $ran.Add("free space $($changes -join ' ')")
-    }
-
     $script:StepDetail = ($ran -join ', ')
 }
 
 function Invoke-WslTrim {
-    # Best-effort fstrim in one distro (starts it if stopped) so freed blocks can be reclaimed;
-    # bounded so a wedged distro cannot hang the step.
+    # Best-effort fstrim in one running distro so freed blocks can be reclaimed (the caller
+    # skips stopped distros: this would start them); bounded so a wedged distro cannot hang the step.
     param(
         [Parameter(Mandatory)] [string] $Wsl,
         [Parameter(Mandatory)] [string] $Distro
@@ -1527,7 +1997,8 @@ function Invoke-WslCompaction {
 
     $targets = [System.Collections.Generic.List[psobject]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
-    foreach ($distro in @(Get-WslInventory)) {
+    $readErrors = [System.Collections.Generic.List[string]]::new()
+    foreach ($distro in @(Get-WslInventory -ReadErrors $readErrors)) {
         if ($distro.Version -eq 1) {
             # WSL 1 keeps its files in the Windows filesystem - no disk image.
             continue
@@ -1542,7 +2013,7 @@ function Invoke-WslCompaction {
         }
         else {
             $letter = $distro.VhdPath.Substring(0, 1)
-            $health = Get-VolumeDiskHealth -DriveLetter $letter
+            $health = (Get-VolumeDiskInfo -DriveLetter $letter).Health
             $volume = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
             $imageSize = (Get-Item -LiteralPath $distro.VhdPath).Length
             $needed = [math]::Max(1GB, [int64]($imageSize * 0.1))
@@ -1563,15 +2034,25 @@ function Invoke-WslCompaction {
     }
 
     if ($targets.Count -eq 0) {
-        $script:StepStatus = if ($skipped.Count -gt 0) { 'WARN' } else { 'SKIP' }
-        $script:StepDetail = if ($skipped.Count -gt 0) { "nothing compacted; skipped: $($skipped -join ', ')" } else { 'no WSL 2 distributions with a disk image' }
+        $script:StepStatus = if ($skipped.Count -gt 0 -or $readErrors.Count -gt 0) { 'WARN' } else { 'SKIP' }
+        $script:StepDetail = if ($skipped.Count -gt 0 -or $readErrors.Count -gt 0) {
+            (@('nothing compacted') + @(if ($skipped.Count -gt 0) { "skipped: $($skipped -join ', ')" }) + @($readErrors)) -join '; '
+        }
+        else {
+            'no WSL 2 distributions with a disk image'
+        }
         Write-Output "$script:StepDetail (WSL was not shut down)."
         return
     }
 
-    Write-Output 'Trimming free space inside each distro (fstrim) so the compaction can reclaim it...'
+    Write-Output 'Trimming free space inside each running distro (fstrim) so the compaction can reclaim it...'
+    $running = @(Get-WslRunningDistro)
     foreach ($target in $targets) {
         if ($target.Name -match '^docker-desktop') {
+            continue
+        }
+        if ($running -notcontains $target.Name) {
+            Write-Output "  fstrim in $($target.Name) skipped: not running (it is not started just to trim)"
             continue
         }
         try {
@@ -1642,14 +2123,56 @@ function Invoke-WslCompaction {
     if ($skipped.Count -gt 0) {
         $parts.Add("skipped: $($skipped -join ', ')")
     }
+    $parts.AddRange($readErrors)
     if ($failed.Count -gt 0) {
         $parts.Add("failed: $($failed -join ', ')")
         throw ($parts -join '; ')
     }
-    if ($skipped.Count -gt 0) {
+    if ($skipped.Count -gt 0 -or $readErrors.Count -gt 0) {
         $script:StepStatus = 'WARN'
     }
     $script:StepDetail = $parts -join '; '
+}
+
+function Get-HealthEvent {
+    # Events matching the filter. An empty array means the log was read and holds none (the
+    # healthy case); $null means it could not be read, and a warning is added.
+    param(
+        [Parameter(Mandatory)] [hashtable] $Filter,
+        [Parameter(Mandatory)] [System.Collections.Generic.List[string]] $Warnings,
+        [int] $MaxEvents = 0
+    )
+
+    $query = @{ FilterHashtable = $Filter; ErrorAction = 'Stop' }
+    if ($MaxEvents -gt 0) {
+        $query.MaxEvents = $MaxEvents
+    }
+    try {
+        return , @(Get-WinEvent @query)
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+            return , @()
+        }
+        $Warnings.Add("could not read the $($Filter.LogName) log ($($_.Exception.Message))")
+        return $null
+    }
+}
+
+function Get-StartupExecutable {
+    # The program path of a startup command line, without its arguments (which may hold secrets).
+    param(
+        [AllowEmptyString()] [string] $Command
+    )
+
+    $text = $Command.Trim()
+    if ($text -match '^"([^"]+)"') {
+        return $Matches[1]
+    }
+    if ($text -match '^(.+?\.(exe|bat|cmd|com|lnk|vbs|ps1))(\s|$)') {
+        return $Matches[1]
+    }
+    return ($text -split '\s+')[0]
 }
 
 function Invoke-HealthCheck {
@@ -1749,11 +2272,12 @@ function Invoke-HealthCheck {
     $since = (Get-Date).AddDays(-7)
 
     $storageProviders = @('disk', 'Ntfs', 'Microsoft-Windows-Ntfs', 'volmgr', 'stornvme', 'storahci', 'Microsoft-Windows-WHEA-Logger')
-    $storageEvents = @(
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $storageProviders; Level = 1, 2; StartTime = $since } `
-            -ErrorAction SilentlyContinue
-    )
-    if ($storageEvents.Count -gt 0) {
+    $storageEvents = Get-HealthEvent -Warnings $warnings `
+        -Filter @{ LogName = 'System'; ProviderName = $storageProviders; Level = 1, 2; StartTime = $since }
+    if ($null -eq $storageEvents) {
+        Write-Output '  could not read the System log for storage / hardware events'
+    }
+    elseif ($storageEvents.Count -gt 0) {
         $groups = @($storageEvents | Group-Object -Property ProviderName, Id | Sort-Object -Property Count -Descending | Select-Object -First 5)
         foreach ($group in $groups) {
             $sample = $group.Group[0]
@@ -1767,19 +2291,15 @@ function Invoke-HealthCheck {
         Write-Output '  no disk / filesystem / hardware (WHEA) error events'
     }
 
-    $unexpectedShutdowns = @(
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since } `
-            -ErrorAction SilentlyContinue
-    )
-    if ($unexpectedShutdowns.Count -gt 0) {
+    $unexpectedShutdowns = Get-HealthEvent -Warnings $warnings `
+        -Filter @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since }
+    if ($null -ne $unexpectedShutdowns -and $unexpectedShutdowns.Count -gt 0) {
         Write-Output "  $($unexpectedShutdowns.Count) unexpected shutdown(s) (Kernel-Power 41)"
         $warnings.Add("$($unexpectedShutdowns.Count) unexpected shutdown(s)")
     }
-    $bugchecks = @(
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since } `
-            -ErrorAction SilentlyContinue
-    )
-    if ($bugchecks.Count -gt 0) {
+    $bugchecks = Get-HealthEvent -Warnings $warnings `
+        -Filter @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since }
+    if ($null -ne $bugchecks -and $bugchecks.Count -gt 0) {
         Write-Output "  $($bugchecks.Count) bugcheck / blue screen(s)"
         $warnings.Add("$($bugchecks.Count) bugcheck(s)")
     }
@@ -1787,33 +2307,34 @@ function Invoke-HealthCheck {
     Write-Output ''
     Write-Output '--- Boot performance ---'
     $bootTimes = [System.Collections.Generic.List[string]]::new()
-    try {
-        $bootEvents = @(
-            Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } `
-                -MaxEvents 5 -ErrorAction SilentlyContinue
-        )
-        foreach ($bootEvent in $bootEvents) {
-            $node = ([xml]$bootEvent.ToXml()).SelectSingleNode("//*[local-name()='Data'][@Name='BootTime']")
-            if ($node) {
-                $bootTimes.Add(('{0:N0}s' -f ([double]$node.InnerText / 1000)))
-            }
+    $bootEvents = Get-HealthEvent -Warnings $warnings -MaxEvents 5 `
+        -Filter @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 }
+    foreach ($bootEvent in $bootEvents) {
+        $node = ([xml]$bootEvent.ToXml()).SelectSingleNode("//*[local-name()='Data'][@Name='BootTime']")
+        if ($node) {
+            $bootTimes.Add(('{0:N0}s' -f ([double]$node.InnerText / 1000)))
         }
-    }
-    catch {
-        Write-Verbose "Could not read boot performance events: $($_.Exception.Message)"
     }
     if ($bootTimes.Count -gt 0) {
         Write-Output "  last boots, newest first: $($bootTimes -join ', ')"
     }
-    else {
+    elseif ($null -ne $bootEvents) {
         Write-Output '  no boot performance data'
     }
 
     Write-Output ''
-    $startup = @(Get-CimInstance -ClassName Win32_StartupCommand -ErrorAction SilentlyContinue | Sort-Object -Property Name)
-    Write-Output "--- Startup entries ($($startup.Count)) ---"
-    foreach ($entry in $startup) {
-        Write-Output ('  {0}  [{1}]  {2}' -f $entry.Name, $entry.Location, $entry.Command)
+    $startup = $null
+    try {
+        $startup = @(Get-CimInstance -ClassName Win32_StartupCommand -ErrorAction Stop | Sort-Object -Property Name)
+    }
+    catch {
+        $warnings.Add("could not read the startup entries ($($_.Exception.Message))")
+    }
+    if ($null -ne $startup) {
+        Write-Output "--- Startup entries ($($startup.Count)) ---"
+        foreach ($entry in $startup) {
+            Write-Output ('  {0}  [{1}]  {2}' -f $entry.Name, $entry.Location, (Get-StartupExecutable -Command ([string]$entry.Command)))
+        }
     }
 
     if ($critical.Count -gt 0) {
@@ -1836,6 +2357,7 @@ function Invoke-VolumeOptimization {
         [Parameter(Mandatory)] [ValidateSet('Hdd', 'Other')] [string] $Media
     )
 
+    # One disk lookup per volume: the kind picks the lane, the health gates the run.
     $targets = @(
         Get-Volume |
             Where-Object {
@@ -1844,8 +2366,11 @@ function Invoke-VolumeOptimization {
                 @('NTFS', 'ReFS') -contains $_.FileSystemType
             } |
             Sort-Object -Property DriveLetter |
-            Where-Object {
-                ((Get-VolumeMediaType -DriveLetter ([string]$_.DriveLetter)) -eq 'HDD') -eq ($Media -eq 'Hdd')
+            ForEach-Object {
+                $info = Get-VolumeDiskInfo -DriveLetter ([string]$_.DriveLetter)
+                if (($info.MediaType -eq 'HDD') -eq ($Media -eq 'Hdd')) {
+                    [pscustomobject]@{ Volume = $_; Health = $info.Health }
+                }
             }
     )
 
@@ -1857,11 +2382,12 @@ function Invoke-VolumeOptimization {
     $optimized = [System.Collections.Generic.List[string]]::new()
     $failed = [System.Collections.Generic.List[string]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
-    foreach ($volume in $targets) {
+    foreach ($target in $targets) {
+        $volume = $target.Volume
         $letter = [string]$volume.DriveLetter
 
         # Don't thrash a failing disk for hours; back it up first. (Unknown health goes ahead.)
-        $health = Get-VolumeDiskHealth -DriveLetter $letter
+        $health = $target.Health
         if ($health -and $health -ne 'Healthy') {
             Write-Warning "  ${letter}: skipped - its disk reports $health; back it up and check it before optimizing"
             $skipped.Add("${letter}: (disk $health)")
@@ -1904,7 +2430,22 @@ function Invoke-DefenderMaintenance {
         return
     }
 
-    $status = Get-MpComputerStatus -ErrorAction Stop
+    $service = Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+    if (-not $service -or $service.Status -ne 'Running') {
+        $script:StepStatus = 'SKIP'
+        $script:StepDetail = 'the Microsoft Defender service (WinDefend) is not running'
+        Write-Output $script:StepDetail
+        return
+    }
+    try {
+        $status = Get-MpComputerStatus -ErrorAction Stop
+    }
+    catch {
+        $script:StepStatus = 'SKIP'
+        $script:StepDetail = "could not read the Defender status ($($_.Exception.Message))"
+        Write-Output $script:StepDetail
+        return
+    }
     $mode = [string](Get-PropertyValue -InputObject $status -Name 'AMRunningMode')
     if (-not $status.AMServiceEnabled -or $mode -match 'Passive|Not running') {
         # A third-party antivirus owns protection; scanning with Defender here
@@ -1927,7 +2468,13 @@ function Invoke-DefenderMaintenance {
         $warnings.Add('signature update failed')
     }
 
-    $status = Get-MpComputerStatus -ErrorAction Stop
+    try {
+        $status = Get-MpComputerStatus -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Could not refresh the Defender status: $($_.Exception.Message)"
+        $warnings.Add('could not refresh the Defender status after the signature update')
+    }
     $signatureAge = Get-PropertyValue -InputObject $status -Name 'AntivirusSignatureAge'
     $realTime = Get-PropertyValue -InputObject $status -Name 'RealTimeProtectionEnabled'
     $tamper = Get-PropertyValue -InputObject $status -Name 'IsTamperProtected'
@@ -1942,7 +2489,7 @@ function Invoke-DefenderMaintenance {
 
     $scanStart = Get-Date
     try {
-        Invoke-DefenderScan -ScanType QuickScan -Status $status
+        Invoke-DefenderScan -ScanType QuickScan -Status $status -TimeoutMinutes 60 -Warnings $warnings
     }
     catch {
         Write-Warning "Quick scan failed: $($_.Exception.Message)"
@@ -1964,10 +2511,16 @@ function Invoke-DefenderMaintenance {
         }
     }
 
-    Invoke-DefenderScan -ScanType FullScan -Status $status
+    try {
+        Invoke-DefenderScan -ScanType FullScan -Status $status -TimeoutMinutes 480 -Warnings $warnings
+    }
+    catch {
+        Write-Warning "Full scan failed: $($_.Exception.Message)"
+        $problems.Add("full scan failed: $($_.Exception.Message)")
+    }
 
-    # Threats still active after the scans are a FAIL; ones Defender already
-    # quarantined / removed during them are worth a WARN.
+    # Threats still active are a FAIL; ones Defender already quarantined / removed since
+    # the scan started (real-time detections included) are worth a WARN.
     $active = @(Get-ActiveThreatName)
     $detected = @(
         Get-MpThreatDetection -ErrorAction SilentlyContinue |
@@ -1979,7 +2532,7 @@ function Invoke-DefenderMaintenance {
         $problems.Add("$($active.Count) active threat(s): $names")
     }
     elseif ($detected.Count -gt 0) {
-        $warnings.Add("$($detected.Count) threat detection(s) during the scans, handled by Defender")
+        $warnings.Add("$($detected.Count) threat detection(s) since the scan started, handled by Defender")
     }
 
     if ($problems.Count -gt 0) {
@@ -1997,7 +2550,8 @@ function Get-ActiveThreatName {
     # Names of the threats Defender still lists as active (not yet remediated).
     Get-MpThreat -ErrorAction SilentlyContinue |
         Where-Object { Get-PropertyValue -InputObject $_ -Name 'IsActive' } |
-        ForEach-Object { Get-PropertyValue -InputObject $_ -Name 'ThreatName' }
+        ForEach-Object { Get-PropertyValue -InputObject $_ -Name 'ThreatName' } |
+        Where-Object { $_ }
 }
 
 function Invoke-DefenderScan {
@@ -2006,7 +2560,9 @@ function Invoke-DefenderScan {
     # the last scan of the same type took ($Status: Get-MpComputerStatus).
     param(
         [Parameter(Mandatory)] [ValidateSet('QuickScan', 'FullScan')] [string] $ScanType,
-        [Parameter(Mandatory)] $Status
+        [Parameter(Mandatory)] $Status,
+        [Parameter(Mandatory)] [int] $TimeoutMinutes,
+        [Parameter(Mandatory)] [System.Collections.Generic.List[string]] $Warnings
     )
 
     $kind = $ScanType -replace 'Scan$'
@@ -2027,6 +2583,16 @@ function Invoke-DefenderScan {
     try {
         while ($job.State -in 'NotStarted', 'Running') {
             $elapsed = (Get-Date) - $started
+            if ($elapsed.TotalMinutes -ge $TimeoutMinutes) {
+                Write-Progress -Activity $activity -Completed
+                Write-Warning "$ScanType did not finish within $TimeoutMinutes minutes; stopping it."
+                $Warnings.Add("$($ScanType.ToLower()) timed out after $TimeoutMinutes min and was stopped")
+                Stop-Job -Job $job
+                if (Get-Command -Name Stop-MpScan -ErrorAction SilentlyContinue) {
+                    Stop-MpScan -ErrorAction SilentlyContinue
+                }
+                return
+            }
             $progress = @{
                 Activity = $activity
                 Status   = '{0:hh\:mm\:ss} elapsed' -f $elapsed
@@ -2056,23 +2622,51 @@ function Invoke-DefenderScan {
     Write-Output ('{0} finished in {1:hh\:mm\:ss}' -f $ScanType, ((Get-Date) - $started))
 }
 
+function Grant-SummaryRead {
+    # The unelevated launcher window cannot read the Administrators-only run folder;
+    # let the invoking user read just this file so the launcher can echo the summary.
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User, 'Read', 'Allow'))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
 $script:SelfPath = $PSCommandPath
 # cleanmgr /sagerun profile number (StateFlags<N>).
 $script:SagerunProfile = 100
-# Per-run logs. Not under %TEMP%: a later run's Disk Cleanup would empty them.
-$script:RunsRoot = Join-Path $env:LOCALAPPDATA 'windows_maintenance\runs'
+# Per-run logs. Not under %TEMP%: a later run's Disk Cleanup would empty them. Under
+# ProgramData (Administrators and SYSTEM only), not a user-writable profile folder,
+# because elevated processes write and delete there. GetFolderPath, not
+# $env:ProgramData: a per-user environment override could redirect the variable.
+$script:RunsRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'windows_maintenance\runs'
 $script:RunsKept = 10
 
 $script:IsAdmin = Test-Administrator
+if ($script:IsAdmin) {
+    Initialize-MachineModulePath
+}
 
 # Child mode: this process was launched by the orchestrator to run one step.
 if ($RunStep) {
-    if ([string]::IsNullOrEmpty($RunDir)) {
-        Write-Error '-RunStep requires -RunDir.'
+    if ([string]::IsNullOrEmpty($RunDir) -or [string]::IsNullOrEmpty($Nonce)) {
+        Write-Error '-RunStep requires -RunDir and -Nonce.'
+        exit 1
+    }
+    if (-not (Test-StepAuthorized -RunDir $RunDir -Step $RunStep -Nonce $Nonce)) {
+        Write-Error '-RunStep is only for the maintenance run that launches it (run directory or nonce not recognised).'
         exit 1
     }
     Invoke-MaintenanceStep -Step $RunStep -RunDir $RunDir
     exit 1  # Invoke-MaintenanceStep always exits; this is just a guard.
+}
+
+if ($Relaunched -and (-not $script:IsAdmin -or [string]::IsNullOrEmpty($RunDir) -or [string]::IsNullOrEmpty($Nonce))) {
+    Write-Error '-Relaunched is only for the elevated relaunch this script starts itself (it needs Administrator, -RunDir and -Nonce).'
+    exit 1
 }
 
 # Up-front plan and consent, before anything (even UAC); the elevated relaunch skips it.
@@ -2088,9 +2682,12 @@ if (-not $Relaunched) {
 
 # Self-elevate: relaunch elevated in a new console and mirror its exit code. Step windows
 # inherit the elevation. The elevated console writes summary.txt for this window to echo.
+# This window cannot write to the Administrators-only runs folder, so it picks the run
+# directory and a nonce and hands both over; the elevated side validates the directory and
+# stores the nonce in each step folder, where only a step window it launched can match it.
 if (-not $script:IsAdmin) {
     Write-Output 'Most steps need Administrator - relaunching elevated (a UAC prompt will appear)...'
-    $launchedAt = Get-Date
+    $launchRunDir = Join-Path $script:RunsRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
 
     $childArgs = @(
         '-NoProfile'
@@ -2099,6 +2696,10 @@ if (-not $script:IsAdmin) {
         '-File'
         (Format-ProcessArgument $PSCommandPath)
         '-Relaunched'
+        '-RunDir'
+        (Format-ProcessArgument $launchRunDir)
+        '-Nonce'
+        (Get-RunNonce)
     )
 
     try {
@@ -2110,177 +2711,244 @@ if (-not $script:IsAdmin) {
         exit 1
     }
 
-    $summaryFile = Get-ChildItem -LiteralPath $script:RunsRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.CreationTime -ge $launchedAt.AddSeconds(-5) } |
-        ForEach-Object { Join-Path $_.FullName 'summary.txt' } |
-        Where-Object { Test-Path -LiteralPath $_ } |
-        Select-Object -First 1
-    if ($summaryFile) {
-        Get-Content -LiteralPath $summaryFile | Write-Output
+    try {
+        Get-Content -LiteralPath (Join-Path $launchRunDir 'summary.txt') -Encoding UTF8 | Write-Output
+    }
+    catch {
+        Write-Warning "Could not show the summary ($($_.Exception.Message)); the logs are in $launchRunDir."
     }
     exit ([int]$child.ExitCode)
 }
 
 $overallStart = Get-Date
-$script:RunDir = Join-Path $script:RunsRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
-New-Item -ItemType Directory -Path $script:RunDir -Force | Out-Null
-Invoke-RunRetention -Root $script:RunsRoot -Keep $script:RunsKept
-
-Write-Output "Windows maintenance run - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-Write-Output "Host: $env:COMPUTERNAME   User: $env:USERNAME   Elevated: $script:IsAdmin   Disk Cleanup profile: $script:SagerunProfile"
-Write-Output "Per-step windows and logs: $script:RunDir"
-$spaceBefore = Get-FixedVolumeSpace
-Invoke-Preflight -Space $spaceBefore
-Invoke-RestorePoint
-
-# Order matters: repair the component store before cleaning it, compact WSL
-# disks before the SSD retrim so the freed space gets retrimmed, and health-check
-# the disks (its filesystem scan reads every volume) before the defrag starts.
-# Updates stay one at a time: they share the update agent and Windows' single
-# MSI install slot, a driver update can drop the network, Disk Cleanup deletes
-# update leftovers, and winget upgrading Microsoft.WSL runs wsl --shutdown.
-$plannedStages = @(
-    @{
-        Lanes = @(
-            @{
-                Steps = @(
-                    @{ Name = 'Windows Update'; Step = 'WindowsUpdate' }
-                    @{ Name = 'Driver updates (Windows Update)'; Step = 'DriverUpdate' }
-                    @{ Name = 'winget upgrade (user)'; Step = 'Winget'; Unelevated = $true }
-                    @{ Name = 'winget upgrade (system)'; Step = 'WingetSystem' }
-                    @{ Name = 'Health check (disks, event log)'; Step = 'HealthCheck' }
-                )
-            }
-        )
-    }
-    @{
-        Lanes = @(
-            @{
-                Steps = @(
-                    @{ Name = 'System file integrity (DISM + SFC)'; Step = 'Integrity' }
-                    @{ Name = 'Disk Cleanup + WinSxS'; Step = 'DiskCleanup' }
-                    @{ Name = 'WSL disk compaction'; Step = 'WslCompact' }
-                )
-            }
-            @{
-                Steps = @(
-                    @{ Name = 'Defrag hard disk volumes'; Step = 'DefragHdd' }
-                )
-            }
-        )
-    }
-    @{
-        Lanes = @(
-            @{
-                Steps = @(
-                    @{ Name = 'Optimize SSD / other volumes'; Step = 'OptimizeOther' }
-                )
-            }
-        )
-    }
-    @{
-        # Alone: the full scan also reads the hard disk and could hold a WSL
-        # disk image open.
-        Lanes = @(
-            @{
-                Steps = @(
-                    @{ Name = 'Defender update + scan'; Step = 'Defender' }
-                )
-            }
-        )
-    }
-)
-
-foreach ($plannedStage in $plannedStages) {
-    foreach ($plannedLane in $plannedStage.Lanes) {
-        $script:StepCount += $plannedLane.Steps.Count
-    }
-}
-foreach ($plannedStage in $plannedStages) {
-    Invoke-StepStage -Lanes $plannedStage.Lanes
-}
-
-# Mirror the summary to summary.txt so the un-elevated launcher window can
-# echo it after this (elevated, auto-closing) console is gone.
+$runDirReady = $false
 $summaryTranscript = $false
+$mutexHeld = $false
+$exitCode = 1
+$mutex = [System.Threading.Mutex]::new($false, 'Global\windows_maintenance')
 try {
-    Start-Transcript -LiteralPath (Join-Path $script:RunDir 'summary.txt') -Force | Out-Null
-    $summaryTranscript = $true
-}
-catch {
-    Write-Verbose "Summary transcript unavailable: $($_.Exception.Message)"
-}
-
-$span = (Get-Date) - $overallStart
-Write-Output ''
-Write-Output ('=' * 72)
-Write-Output ('  SUMMARY   (total {0:hh\:mm\:ss})' -f $span)
-Write-Output ('=' * 72)
-$script:Results |
-    Sort-Object -Property Order |
-    Format-Table -AutoSize -Property Step, Status, Duration, Detail |
-    Out-String |
-    Write-Output
-
-Write-Output "Per-step output logs: $script:RunDir"
-
-$spaceAfter = Get-FixedVolumeSpace
-$spaceLines = [System.Collections.Generic.List[string]]::new()
-foreach ($letter in ($spaceBefore.Keys | Sort-Object)) {
-    if (-not $spaceAfter.ContainsKey($letter)) {
-        continue
+    try {
+        $mutexHeld = $mutex.WaitOne(0)
     }
-    $freeBefore = $spaceBefore[$letter].Free
-    $freeAfter = $spaceAfter[$letter].Free
-    $sign = if ($freeAfter -ge $freeBefore) { '+' } else { '' }
-    $spaceLines.Add(('  {0}: {1} free -> {2} free ({3}{4})' -f
-            $letter, (Format-ByteSize $freeBefore), (Format-ByteSize $freeAfter), $sign, (Format-ByteSize ($freeAfter - $freeBefore))))
-}
-if ($spaceLines.Count -gt 0) {
-    Write-Output 'Free space, start -> end of run:'
-    Write-Output $spaceLines.ToArray()
-}
+    catch [System.Threading.AbandonedMutexException] {
+        # A previous run died while holding it; this one now owns it.
+        $mutexHeld = $true
+    }
+    if (-not $mutexHeld) {
+        Write-Warning 'Another windows_maintenance run is already in progress; not starting a second one.'
+        exit 1
+    }
 
-if ($script:RebootRequired) {
-    Write-Warning 'A system reboot is required to finish installing updates. This script does not reboot.'
-}
+    Initialize-AdminOnlyDirectory -Path (Split-Path -Path $script:RunsRoot -Parent)
+    Initialize-AdminOnlyDirectory -Path $script:RunsRoot
 
-$exitCode = 0
-
-$failedSteps = @($script:Results | Where-Object { $_.Status -eq 'FAIL' })
-if ($failedSteps.Count -gt 0) {
-    Write-Warning "$($failedSteps.Count) of $($script:Results.Count) step(s) failed - see the summary above."
-    $exitCode = 1
-}
-
-# WARN never fails the run, but do not let a finding scroll past unnoticed.
-$warnSteps = @($script:Results | Where-Object { $_.Status -eq 'WARN' })
-if ($warnSteps.Count -gt 0) {
-    Write-Warning "$($warnSteps.Count) step(s) finished with warnings ($(($warnSteps | ForEach-Object { $_.Step }) -join ', ')) - details in the summary above and the per-step logs."
-}
-
-if ($exitCode -eq 0) {
-    if ($warnSteps.Count -gt 0) {
-        Write-Output 'All maintenance steps completed (with warnings).'
+    if ($Relaunched) {
+        # The launcher chose the directory: it must be a new run folder directly in the runs root.
+        $script:RunDir = [System.IO.Path]::GetFullPath($RunDir)
+        if ((Split-Path -Path $script:RunDir -Parent) -ine $script:RunsRoot -or
+            (Split-Path -Path $script:RunDir -Leaf) -notmatch '^\d{8}_\d{6}$' -or
+            (Test-Path -LiteralPath $script:RunDir)) {
+            throw "-RunDir '$RunDir' is not a new run folder in $script:RunsRoot."
+        }
     }
     else {
-        Write-Output 'All maintenance steps completed successfully.'
+        $script:RunDir = Join-Path $script:RunsRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
+        $script:Nonce = Get-RunNonce
     }
-}
-
-if ($summaryTranscript) {
+    New-Item -ItemType Directory -Path $script:RunDir | Out-Null
+    Assert-NotReparsePoint -Path $script:RunDir
+    $runDirReady = $true
     try {
-        Stop-Transcript | Out-Null
+        Invoke-RunRetention -Root $script:RunsRoot -Keep $script:RunsKept
     }
     catch {
-        Write-Verbose "Stop-Transcript: $($_.Exception.Message)"
+        Write-Warning "Could not prune old runs: $($_.Exception.Message)"
+    }
+
+    Write-Output "Windows maintenance run - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    Write-Output "Host: $env:COMPUTERNAME   User: $env:USERNAME   Elevated: $script:IsAdmin   Disk Cleanup profile: $script:SagerunProfile"
+    Write-Output "Per-step windows and logs: $script:RunDir"
+    $spaceBefore = Get-FixedVolumeSpace
+    Invoke-Preflight -Space $spaceBefore
+    Invoke-RestorePoint
+
+    # Order matters: repair the component store before cleaning it, compact WSL
+    # disks before the SSD retrim so the freed space gets retrimmed, and health-check
+    # the disks (its filesystem scan reads every volume) before the defrag starts.
+    # Updates stay one at a time: they share the update agent and Windows' single
+    # MSI install slot, a driver update can drop the network, Disk Cleanup deletes
+    # update leftovers, and winget upgrading Microsoft.WSL runs wsl --shutdown.
+    $plannedStages = @(
+        @{
+            Lanes = @(
+                @{
+                    Steps = @(
+                        @{ Step = 'WindowsUpdate' }
+                        @{ Step = 'DriverUpdate' }
+                        @{ Step = 'Winget'; Unelevated = $true }
+                        @{ Step = 'WingetSystem' }
+                        @{ Step = 'HealthCheck' }
+                    )
+                }
+            )
+        }
+        @{
+            Lanes = @(
+                @{
+                    Steps = @(
+                        @{ Step = 'Integrity' }
+                        @{ Step = 'DiskCleanup' }
+                    )
+                }
+                @{
+                    Steps = @(
+                        @{ Step = 'DefragHdd' }
+                    )
+                }
+            )
+        }
+        @{
+            # Alone: it shuts WSL down and needs the disk images unlocked, so no
+            # defrag may be reading the disks it compacts.
+            Lanes = @(
+                @{
+                    Steps = @(
+                        @{ Step = 'WslCompact' }
+                    )
+                }
+            )
+        }
+        @{
+            Lanes = @(
+                @{
+                    Steps = @(
+                        @{ Step = 'OptimizeOther' }
+                    )
+                }
+            )
+        }
+        @{
+            # Alone: the full scan also reads the hard disk and could hold a WSL
+            # disk image open.
+            Lanes = @(
+                @{
+                    Steps = @(
+                        @{ Step = 'Defender' }
+                    )
+                }
+            )
+        }
+    )
+
+    foreach ($plannedStage in $plannedStages) {
+        foreach ($plannedLane in $plannedStage.Lanes) {
+            $script:StepCount += $plannedLane.Steps.Count
+        }
+    }
+    foreach ($plannedStage in $plannedStages) {
+        Invoke-StepStage -Lanes $plannedStage.Lanes
+    }
+
+    # Mirror the summary to summary.txt so the un-elevated launcher window can
+    # echo it after this (elevated, auto-closing) console is gone.
+    try {
+        Start-Transcript -LiteralPath (Join-Path $script:RunDir 'summary.txt') -Force | Out-Null
+        $summaryTranscript = $true
+    }
+    catch {
+        Write-Verbose "Summary transcript unavailable: $($_.Exception.Message)"
+    }
+
+    $span = (Get-Date) - $overallStart
+    Write-Output ''
+    Write-Output ('=' * 72)
+    Write-Output ('  SUMMARY   (total {0:hh\:mm\:ss})' -f $span)
+    Write-Output ('=' * 72)
+    $script:Results |
+        Sort-Object -Property Order |
+        Format-Table -AutoSize -Property Step, Status, Duration, Detail |
+        Out-String |
+        Write-Output
+
+    Write-Output "Per-step output logs: $script:RunDir"
+
+    $spaceAfter = Get-FixedVolumeSpace
+    $spaceLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($letter in ($spaceBefore.Keys | Sort-Object)) {
+        if (-not $spaceAfter.ContainsKey($letter)) {
+            continue
+        }
+        $freeBefore = $spaceBefore[$letter].Free
+        $freeAfter = $spaceAfter[$letter].Free
+        $sign = if ($freeAfter -ge $freeBefore) { '+' } else { '' }
+        $spaceLines.Add(('  {0}: {1} free -> {2} free ({3}{4})' -f
+                $letter, (Format-ByteSize $freeBefore), (Format-ByteSize $freeAfter), $sign, (Format-ByteSize ($freeAfter - $freeBefore))))
+    }
+    if ($spaceLines.Count -gt 0) {
+        Write-Output 'Free space, start -> end of run:'
+        Write-Output $spaceLines.ToArray()
+    }
+
+    if ($script:RebootRequired) {
+        Write-Warning 'A system reboot is required to finish installing updates. This script does not reboot.'
+    }
+
+    $exitCode = 0
+
+    $failedSteps = @($script:Results | Where-Object { $_.Status -eq 'FAIL' })
+    if ($failedSteps.Count -gt 0) {
+        Write-Warning "$($failedSteps.Count) of $($script:Results.Count) step(s) failed - see the summary above."
+        $exitCode = 1
+    }
+
+    # WARN never fails the run, but do not let a finding scroll past unnoticed.
+    $warnSteps = @($script:Results | Where-Object { $_.Status -eq 'WARN' })
+    if ($warnSteps.Count -gt 0) {
+        Write-Warning "$($warnSteps.Count) step(s) finished with warnings ($(($warnSteps | ForEach-Object { $_.Step }) -join ', ')) - details in the summary above and the per-step logs."
+    }
+
+    if ($exitCode -eq 0) {
+        if ($warnSteps.Count -gt 0) {
+            Write-Output 'All maintenance steps completed (with warnings).'
+        }
+        else {
+            Write-Output 'All maintenance steps completed successfully.'
+        }
     }
 }
+catch {
+    $exitCode = 1
+    $failure = "The maintenance run stopped on an error: $($_.Exception.Message)"
+    Write-Warning $failure
+    if ($runDirReady) {
+        try {
+            Set-Content -LiteralPath (Join-Path $script:RunDir 'error.txt') -Value ($failure, ($_ | Out-String)) -Encoding UTF8
+        }
+        catch {
+            Write-Warning "Could not write error.txt: $($_.Exception.Message)"
+        }
+    }
+}
+finally {
+    if ($summaryTranscript) {
+        try {
+            Stop-Transcript | Out-Null
+            Grant-SummaryRead -Path (Join-Path $script:RunDir 'summary.txt')
+        }
+        catch {
+            Write-Verbose "Summary finish: $($_.Exception.Message)"
+        }
+    }
+    if ($mutexHeld) {
+        $mutex.ReleaseMutex()
+    }
+    $mutex.Dispose()
 
-# Never wait for a keypress; when this is the elevated relaunch, linger briefly
-# before its console closes.
-if ($Relaunched) {
-    Start-Sleep -Seconds 5
+    # Never wait for a keypress; when this is the elevated relaunch, linger briefly
+    # before its console closes.
+    if ($Relaunched) {
+        Start-Sleep -Seconds 5
+    }
 }
 
 exit $exitCode

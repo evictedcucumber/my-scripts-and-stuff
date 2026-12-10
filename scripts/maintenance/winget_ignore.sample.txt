@@ -1,6 +1,8 @@
-# One winget package Id per line (the "Id" column of `winget list`); "#" comments
-# and blank lines are ignored. Copy this file to winget_ignore.txt next to
-# windows_maintenance.ps1 and edit it there; this sample itself is never read.
+# One winget package Id per line (the "Id" column of `winget list`: letters,
+# digits, ".", "_", "+" and "-"). Blank lines, whole-line "#" comments and
+# trailing " # comment" text are ignored; any other line is skipped with a
+# warning. Copy this file to winget_ignore.txt next to windows_maintenance.ps1
+# and edit it there; this sample itself is never read.
 #
 # Discord.Discord
-# Valve.Steam
+# Valve.Steam   # example of a trailing comment
