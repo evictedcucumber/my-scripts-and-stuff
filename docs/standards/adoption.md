@@ -20,9 +20,9 @@ only for their own paths, so a change limited to `docs/` triggers no checks.
 
 | Rule | File | Status |
 | --- | --- | --- |
-| `PS-50`, `GEN-33`, `GEN-36` | `windows_maintenance.ps1` | **Needs a design decision.** No `-WhatIf`, and Disk Cleanup empties the Recycle Bin. The up-front plan plus the single `[y/N]` prompt is the only gate. Each step runs in its own process, so `-WhatIf` would have to be honoured by the orchestrator (list the steps and skip launching them) and by the elevated relaunch. Decide whether that prompt counts as the explicit opt-in `GEN-33` asks for, or add `-WhatIf`. |
-| `PS-15` | `windows_maintenance.ps1`, `register_yubikey_attach_task.ps1`, `sandbox_setup.ps1` | Backtick line continuation remains in several calls. |
-| `GEN-13` | `windows_maintenance.ps1`, `windows_setup.ps1` | Over 100 columns on about 120 and 195 lines respectively, mostly long string literals and `param`/`Write-Warning` lines, which the rule allows. Not audited line by line. |
-| `GEN-23` | `github_backup.sh` | Lists and checks `jq` up front, but every use is `gh --jq`, which is built into `gh`. The dependency could be dropped from the header, the check, and `flake.nix` (if nothing else needs it). |
-| `SH-33` | `build_wsb.sh` | Line 22 resolves its directory with `pwd`, not `pwd -P`. |
+| `GEN-33`, `GEN-36` | `windows_maintenance.ps1` | Disk Cleanup empties the Recycle Bin. The up-front plan plus the single `[y/N]` prompt is the only gate; decide whether that counts as the explicit opt-in `GEN-33` asks for. (`PS-50` and `PS-51` exemptions: see [powershell.md](powershell.md).) |
+| `PS-15` | `windows_maintenance.ps1`, `register_yubikey_attach_task.ps1`, `sandbox_setup.ps1` | Backtick line continuation remains in a few calls. |
+| `GEN-13` | `windows_maintenance.ps1`, `windows_setup.ps1` | Over 100 columns on about 150 and 200 lines respectively, mostly long string literals and `param`/`Write-Warning` lines, which the rule allows. Not audited line by line. |
+| `SH-33` | `build_wsb.sh` | Line 11 resolves its directory with `pwd`, not `pwd -P`. |
 | `PS-01` | all `.ps1` | `PSUseCompatibleSyntax` (target 5.1) is not enabled, so 7-only syntax is caught by review only. |
+| (none) | `windows_setup.ps1` | `CscService` (Offline Files) is set to Disabled where WinUtil uses Manual. Deliberate; noted in the script header. |

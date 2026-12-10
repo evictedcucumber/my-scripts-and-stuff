@@ -5,8 +5,8 @@ describes the repo layout and how to work in it; [README.md](../../README.md)
 documents how to run each script; these documents define **what a script must look
 like**.
 
-Enforcement today: `shellcheck`, PSScriptAnalyzer and the sandbox `.wsb` check
-run at pre-commit and in CI; everything else is held by review. Open items are
+Enforcement today: `shellcheck`, PSScriptAnalyzer (pinned at 1.25.0) and the
+sandbox `.wsb` check run at pre-commit and in CI; everything else is held by review. Open items are
 in [adoption.md](adoption.md).
 
 - [general.md](general.md): every script, any language.

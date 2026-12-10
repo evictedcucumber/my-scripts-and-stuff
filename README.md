@@ -6,8 +6,8 @@ requirements. See [CLAUDE.md](CLAUDE.md) for repo layout and conventions, and
 [docs/standards/](docs/standards/README.md) for the rules every script must
 follow.
 
-The Nix devShell (`flake.nix`, loaded by direnv via `.envrc`) provides the tools
-the bash scripts need.
+Getting started: clone the repo, then run `direnv allow` (or `nix develop`) to
+load the dev tools the bash scripts need (`flake.nix`, x86_64-linux).
 
 ## scripts/archive/archive_directory.ps1
 
@@ -24,8 +24,10 @@ Help: `Get-Help .\scripts\archive\archive_directory.ps1 -Full`
 ## scripts/git/github_backup.sh
 
 Backs up every repo (public and private) of each GitHub owner in `OWNERS` into
-one password-encrypted, timestamped `.7z` of working trees. Exits 1 if any repo
-failed.
+one password-encrypted, timestamped `.7z`. Each repo is a full clone (all
+branches and tags) with its submodules, plus Git LFS objects when `git-lfs` is
+installed; repos missing either are listed as incomplete. Wikis, issues, pull
+requests and releases are not backed up. Exits 1 if any repo failed.
 
 ```bash
 ./scripts/git/github_backup.sh                                   # back up the default OWNERS into $PWD
@@ -37,14 +39,14 @@ Help: `./scripts/git/github_backup.sh --help`
 ## scripts/git/prune_merged.sh
 
 Cleans up the git repo you run it in (from any directory inside it): removes
-every linked worktree and deletes every local branch whose work is committed
-and already merged into `main`. Prints the plan, with a reason for everything
-it keeps, and asks before changing anything.
+clean linked worktrees and deletes local branches already merged into `main`.
+Prints the plan, with a reason for everything it keeps (dirty, new or unmerged
+work), and asks before changing anything.
 
 ```bash
-prune_merged.sh            # show the plan, confirm, then prune
-prune_merged.sh -n         # show the plan only
-prune_merged.sh -b develop # check merges against develop instead of main
+./scripts/git/prune_merged.sh            # show the plan, confirm, then prune
+./scripts/git/prune_merged.sh -n         # show the plan only
+./scripts/git/prune_merged.sh -b develop # check merges against develop instead of main
 ```
 
 Help: `./scripts/git/prune_merged.sh --help`
@@ -54,7 +56,8 @@ Help: `./scripts/git/prune_merged.sh --help`
 Windows-side helper (not run from WSL/bash) that runs a batch of maintenance
 tasks: Windows Update, drivers, winget, DISM/SFC, Disk Cleanup, WSL disk
 compaction, a health check, defrag and Defender scans. It asks once up front,
-then runs unattended, and relaunches itself elevated.
+then runs unattended, and relaunches itself elevated. The script and
+`winget_ignore.txt` must sit in a folder only administrators can write to.
 
 ```powershell
 .\scripts\maintenance\windows_maintenance.ps1
@@ -69,10 +72,11 @@ Help: `Get-Help .\scripts\maintenance\windows_maintenance.ps1 -Full`
 ## scripts/nix/update_flake.sh
 
 Runs `nix flake update` for the flake in the current directory and commits the
-`flake.lock` change as `chore(flake): sync YYYY-MM-DD`. Never pushes.
+`flake.lock` change as `chore(flake): sync YYYY-MM-DD`. Refuses to run with
+uncommitted `flake.nix`/`flake.lock` changes. Never pushes.
 
 ```bash
-cd ~/repos/foo && update_flake.sh
+cd ~/repos/foo && ~/path/to/my-scripts-and-stuff/scripts/nix/update_flake.sh
 ```
 
 Help: `./scripts/nix/update_flake.sh --help`
@@ -82,7 +86,8 @@ Help: `./scripts/nix/update_flake.sh --help`
 Sets up a Windows host: enables or disables optional features, installs winget
 packages, applies ported WinUtil tweaks and hardening, and imports the O&O
 ShutUp10++ settings. Idempotent, so re-run it to restore anything missing;
-`-WhatIf` is supported.
+`-WhatIf` is supported. It prompts before irreversible steps; pass
+`-Confirm:$false` for unattended runs. Needs Windows PowerShell 5.1.
 
 ```powershell
 # from an elevated Windows PowerShell prompt
@@ -101,9 +106,9 @@ Run from inside WSL: copies a file or directory to the Windows user's Downloads
 folder.
 
 ```bash
-copy_to_downloads.sh ~/reports/2026-09        # -> C:\Users\me\Downloads\2026-09
-copy_to_downloads.sh --force ./build/app.zip
-copy_to_downloads.sh --dry-run --force ./build/app.zip   # preview, change nothing
+./scripts/wsl/copy_to_downloads.sh ~/reports/2026-09        # -> C:\Users\me\Downloads\2026-09
+./scripts/wsl/copy_to_downloads.sh --force ./build/app.zip
+./scripts/wsl/copy_to_downloads.sh --dry-run --force ./build/app.zip   # preview, change nothing
 ```
 
 Help: `./scripts/wsl/copy_to_downloads.sh --help`
@@ -118,14 +123,16 @@ Help: `./scripts/wsl/copy_to_downloads.sh --help`
 `attach_yubikey.ps1` attaches a connected YubiKey to WSL via usbipd-win.
 `register_yubikey_attach_task.ps1` registers a Scheduled Task that runs it
 whenever a USB device is connected. Both run from an elevated PowerShell prompt.
+The task runs a copy installed in `%ProgramFiles%\yubikey_attach`, so re-run the
+register script after editing `attach_yubikey.ps1`.
 
 ```powershell
 .\scripts\wsl\attach_yubikey.ps1
 .\scripts\wsl\register_yubikey_attach_task.ps1
 ```
 
-Before registering the task, copy `attach_yubikey.ps1` to
-`%USERPROFILE%\Documents\Scripts\attach_yubikey.ps1`.
+Files left in `%USERPROFILE%\Documents\Scripts` by older versions are no longer
+used and can be deleted by hand.
 
 Help: `Get-Help .\scripts\wsl\attach_yubikey.ps1 -Full`,
 `Get-Help .\scripts\wsl\register_yubikey_attach_task.ps1 -Full`
@@ -133,7 +140,8 @@ Help: `Get-Help .\scripts\wsl\attach_yubikey.ps1 -Full`,
 ## configs/windows_sandbox/windows_sandbox.wsb
 
 A Windows Sandbox config that sets up a fresh sandbox with dark mode, winget and
-the Microsoft Store. It is self-contained: copy the `.wsb` anywhere on the
+the Microsoft Store. The Store step downloads a pinned third-party install
+script (SHA256-checked) and runs it, so the sandbox needs network access. It is self-contained: copy the `.wsb` anywhere on the
 Windows host and double-click it.
 
 ```bash

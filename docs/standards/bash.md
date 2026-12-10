@@ -32,7 +32,7 @@ WSL interop).
   #
   # What it does, in one to three sentences.
   #
-  # Requirements: gh, git, jq
+  # Requirements: gh, git
   #
   set -euo pipefail
   ```
@@ -130,7 +130,7 @@ WSL interop).
   yields one empty element that has to be normalised away (as `github_backup.sh`
   does), while `< <(printf '')` yields none. Always `read -r`.
 - **SH-27 - MUST NOT** - Use `eval`, or `source` a file the user supplies. Parse JSON
-  with `jq` (or `gh --json ... --jq`), never with `grep`/`sed`. Do not parse `ls`.
+  with `gh --json ... --jq`, never with `grep`/`sed`. Do not parse `ls`.
 
 ## Arguments, help, and configuration
 

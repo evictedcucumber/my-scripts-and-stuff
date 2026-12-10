@@ -8,8 +8,10 @@ for how to read the rule keywords and IDs.
 
 - **GEN-01 - MUST** - Scripts live at `scripts/<category>/<name>.<ext>`: exactly one
   category directory deep. Categories are a single lowercase word naming the
-  domain (`archive`, `git`, `maintenance`, `wsl`). Add a new category only when no
-  existing one fits.
+  domain (`archive`, `git`, `maintenance`, `nix`, `setup`, `wsl`). Add a new category only
+  when no existing one fits. Files that are not standalone scripts (tool configs
+  and the helpers that only serve them) go in `configs/<name>/` and follow the
+  same standards.
 - **GEN-02 - MUST** - File names are `snake_case`: lowercase ASCII letters, digits,
   and underscores. **SHOULD** say what the script does, verb first where natural
   (`copy_to_downloads`, `archive_directory`).
@@ -64,7 +66,7 @@ for how to read the rule keywords and IDs.
   destructive it does (`GEN-35`). Options and environment variables are documented
   once, in the script's help (`usage()` in Bash, comment-based help in PowerShell).
 - **GEN-21 - MUST** - [README.md](../../README.md) has a `## scripts/<category>/<file>`
-  section for every script: a short description, one or more run examples, any
+  section for every script: a short description, run examples (`./scripts/<category>/<name>` paths), any
   one-time setup, and a pointer to `--help` (Bash) or `Get-Help -Full`
   (PowerShell). Options and environment variables live only in the help. Add or
   update the section in the same commit as the script.
@@ -151,15 +153,15 @@ for how to read the rule keywords and IDs.
   script's header. Tools the flake cannot supply (Windows-side 7-Zip, usbipd-win,
   winget, the `PSWindowsUpdate` module) are documented in the header instead.
 - **GEN-61 - MUST** - Detect missing dependencies up front, before doing any work,
-  with a message that names the missing tool (`Error: required command 'jq' not
+  with a message that names the missing tool (`Error: required command '7z' not
   found in PATH.`). Use `command -v` in Bash and `Get-Command` in PowerShell.
-- **GEN-62 - MUST NOT** - Hard-code the location of a tool (`/usr/bin/jq`,
+- **GEN-62 - MUST NOT** - Hard-code the location of a tool (`/usr/bin/gh`,
   `/bin/bash`, `C:\Program Files\7-Zip\7z.exe`) as the only way to find it.
   Resolve it from `PATH`; falling back to a well-known install location after the
   `PATH` lookup fails is fine when documented (`Resolve-SevenZip` in
   `archive_directory.ps1`). Permitted fixed paths: `/usr/bin/env` in a shebang,
   WSL mount points (`/mnt/c`), and Windows system binaries built from
-  `$env:SystemRoot`. *Why:* NixOS has no `/bin/bash` and no `/usr/bin/jq`.
+  `$env:SystemRoot`. *Why:* NixOS has no `/bin/bash` and no `/usr/bin/gh`.
 - **GEN-63 - MUST** - Temporary files and directories are created uniquely
   (`mktemp` in Bash; a timestamped or GUID-named folder under `$env:TEMP` in
   PowerShell), never at a fixed, predictable name. They are removed on exit, or the

@@ -155,6 +155,8 @@ Scheduler, winget, Windows Update). The reference implementations are
   `$PSCmdlet.ShouldProcess(...)`, so `-WhatIf` and `-Confirm` work and `-WhatIf` has
   no side effects (`archive_directory.ps1`). It is **MUST** where the script can
   delete or overwrite user data (`GEN-33`, `GEN-36`).
+  *Exemption:* `windows_maintenance.ps1` has no `-WhatIf`: it is an unattended
+  orchestrator that confirms once up front.
 - **PS-51 - MUST** - Conditional self-elevation (`windows_maintenance.ps1`) is
   allowed only when it:
   1. detects the current state (`Test-Administrator`) and elevates **only** when a
@@ -164,6 +166,9 @@ Scheduler, winget, Windows Update). The reference implementations are
   3. provides an opt-out (`-NoElevate`) under which the affected work is skipped
      and reported, not attempted;
   4. is described in `.DESCRIPTION` (`GEN-37`).
+
+  *Exemption:* `windows_maintenance.ps1` has no `-NoElevate`: it must elevate to
+  do its work.
 
 ## Linting
 
