@@ -7,14 +7,21 @@
     of the WinUtil tweaks, preferences and update profile in use.
 
     A step that fails is reported and the rest still run; within a step, one
-    failing item doesn't stop the others. An OK / FAIL / SKIP summary is
-    printed at the end, and the script exits non-zero if any step failed. A
-    step with nothing configured is skipped. The script never reboots or
-    restarts Explorer; it says when a restart is needed.
+    failing item doesn't stop the others. An OK / WARN / FAIL / SKIP summary is
+    printed at the end, and the script exits non-zero if any step failed. WARN
+    means the step finished but hit something it could only warn about; it
+    doesn't fail the run. A step with nothing configured is skipped. The
+    script never reboots or restarts Explorer; it says when a restart is
+    needed.
 
     Idempotent: re-run it now and then to put back anything missing. Each run
-    only changes what differs from the configuration. Steps 11, 13, 14, 23 and
+    only changes what differs from the configuration. Steps 3, 12, 14, 15 and
     24 run every time but leave the same end state. Supports -WhatIf.
+
+    Irreversible actions ask for confirmation: the UEFI-locked RunAsPPL
+    setting, the deny-Everyone ACLs (Razer folder, Store database), the
+    folder-view reset and the temporary-files cleanup. Pass -Confirm:$false
+    for an unattended run.
 
     Steps:
        1. Windows optional features - enables each feature in $WindowsFeatures
@@ -25,7 +32,16 @@
        2. winget packages - installs each id in $WingetPackages by exact id
           from the winget source (--no-upgrade). A package that is already
           installed is never upgraded; that is windows_maintenance.ps1's job.
-       3. Registry settings - writes each entry in $RegistrySettings, creating
+       3. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
+          from $ShutUp10Url into an Administrators/SYSTEM-only folder under
+          %ProgramData%, runs it only if O&O Software GmbH's signature is valid
+          and the build is at least $ShutUp10MinimumVersion, imports
+          $ShutUp10ConfigPath with /quiet and no restore point (/nosrp), then
+          deletes it. It runs before the registry and service steps so this
+          script's own settings win where both touch the same setting. To
+          refresh the config, re-export from O&O ShutUp10++ (File menu) into
+          configs\ooshutup10\ooshutup10.cfg.
+       4. Registry settings - writes each entry in $RegistrySettings, creating
           the key if needed (a value with the wrong data or type is
           overwritten), then deletes each value in $RemovedRegistryValues.
           HKCU entries apply to the account running the script. Notable
@@ -37,70 +53,88 @@
             register_yubikey_attach_task.ps1's VBScript wrapper.
           - Windows Update is pinned to the installed feature version (quality
             updates and drivers still install until that version ends
-            service).
-       4. Service startup types - sets each service in $ServiceStartupTypes
+            service). On a build with neither DisplayVersion nor ReleaseId the
+            pin is skipped with a warning.
+       5. Service startup types - sets each service in $ServiceStartupTypes
           (sshd and LanmanServer are disabled). Running services are not
           stopped or started; the new type applies from the next boot. A
-          service that doesn't exist is reported and skipped.
-       5. Remove app packages - removes each package in $RemovedAppxPackages
+          service that doesn't exist is warned about and skipped.
+       6. Remove app packages - removes each package in $RemovedAppxPackages
           for all users, closing its running processes first. System packages
           Windows marks as non-removable are reported and skipped.
-       6. Windows AI CoreAI package - Remove: marks the current user's
+       7. Windows AI CoreAI package - Remove: marks the current user's
           MicrosoftWindows.Client.CoreAI package end-of-life and removes it.
-       7. Windows Update tasks - Enable: enables the disabled scheduled tasks
+       8. Windows Update tasks - Enable: enables the disabled scheduled tasks
           in $WindowsUpdateTaskPaths. A task Windows won't let an
           administrator change is warned about, not failed.
-       8. IPv6 on network adapters - Disable: unbinds IPv6 from every
+       9. IPv6 on network adapters - Disable: unbinds IPv6 from every
           adapter. Hyper-V recreates its vEthernet adapters with IPv6
           bound, so a re-run unbinds them again.
-       9. Teredo - Disable.
-      10. Adobe URL block list - Enable: downloads the list pinned in
+      10. Teredo - Disable.
+      11. Adobe URL block list - Enable: downloads the list pinned in
           $AdobeBlockListUrl, checks its SHA-256, and writes its
           "0.0.0.0 <domain>" lines into one marked block in the hosts file,
-          replacing the block from the previous run.
-      11. Razer software auto-install - Disable: empties
+          replacing the block from the previous run. The hosts file is
+          replaced atomically and the previous one kept as hosts.bak.
+      12. Razer software auto-install - Disable: empties
           %SystemRoot%\Installer\Razer and denies Everyone write access to it.
-      12. Right-click menu previous layout - Enable.
-      13. Hibernation - Disable: powercfg /hibernate off (deletes hiberfil.sys).
-      14. Store recommended search results - Disable: denies Everyone access
-          to the Store's store.db. Reported, not failed, when the Store hasn't
-          created that file yet.
-      15. Explorer folder type discovery - Disable: deletes the saved folder
+      13. Right-click menu previous layout - Enable.
+      14. Hibernation - Disable: powercfg /hibernate off (deletes hiberfil.sys).
+      15. Store recommended search results - Disable: denies Everyone access
+          to the Store's store.db. Warned about, not failed, when the Store
+          hasn't created that file yet.
+      16. Explorer folder type discovery - Disable: deletes the saved folder
           views (Bags, BagMRU) and sets one generic view for every folder.
           Destructive the first time: every folder's saved view is reset.
-      16. Defender attack surface reduction rules - Set: adds each rule in
+      17. Defender attack surface reduction rules - Set: adds each rule in
           $AsrRules (block or audit) with Add-MpPreference, which merges into
           the existing list, then reads them back (Tamper Protection can stop
           a change silently).
-      17. Defender network and cloud protection - Set: network protection on,
+      18. Defender network and cloud protection - Set: network protection on,
           cloud block level High, cloud extended timeout 50 s; a stricter
           existing value is kept.
-      18. Password policy - Set: minimum length 14, lockout threshold 10; a
-          stricter existing value is kept.
-      19. Audit policy - Set: turns on the auditing in $AuditSubcategories
+      19. Password policy - Set: minimum length 14, lockout threshold 10; a
+          stricter existing value is kept. The current values are read with
+          secedit (any Windows language); if that fails the step warns and
+          changes nothing.
+      20. Audit policy - Set: turns on the auditing in $AuditSubcategories
           where it is missing; existing auditing is never reduced.
-      20. SMB client hardening - Set: requires signing and encryption and
+      21. SMB client hardening - Set: requires signing and encryption and
           blocks NTLM on the SMB client.
-      21. Firewall hardening - Set: logs blocked traffic (16 MB) on every
+      22. Firewall hardening - Set: logs blocked traffic (16 MB) on every
           profile, blocks all inbound on the Public profile, and sets the
-          interfaces in $PrivateNetworkInterfaces to Private.
-      22. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers
+          connections matching $PrivateNetworkInterfaces (wildcards allowed;
+          the Hyper-V Default Switch and WSL adapters are listed) to Private,
+          so the Public inbound block doesn't cut off their traffic.
+      23. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers
           (1.1.1.1, 1.0.0.1), sets them as the IPv4 DNS servers of every
-          physical adapter, and turns DoH on per adapter, with no fallback to
-          plain UDP.
-      23. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
-          from $ShutUp10Url, runs it only if O&O Software GmbH's signature
-          is valid, imports $ShutUp10ConfigPath with /quiet and no restore
-          point (/nosrp), then deletes it. To refresh that file, re-export
-          from O&O ShutUp10++ (File menu) into
-          configs\ooshutup10\ooshutup10.cfg.
-      24. Temporary files - Remove: deletes the contents of %TEMP% and
-          %SystemRoot%\Temp on every run, skipping files in use.
+          physical adapter not matching $DnsExcludedInterfaces, and turns DoH
+          on per adapter, with no fallback to plain UDP. To revert an adapter:
+          Set-DnsClientServerAddress -InterfaceAlias <name> -ResetServerAddresses
+          (and list it in $DnsExcludedInterfaces so a re-run leaves it alone).
+      24. Temporary files - Remove: deletes files and folders last written
+          more than 24 hours ago in %TEMP% and %SystemRoot%\Temp on every run
+          (folders with rd, which does not follow links), skipping files in
+          use and any link. A folder that is a drive root or
+          a link is refused.
+
+    Hardening applied:
+       - LmCompatibilityLevel=5: NTLMv2 only.
+       - NetBT P-node (no NetBIOS broadcast), LLMNR and mDNS off.
+       - DNS over HTTPS policy: allowed (2), Cloudflare servers registered.
+       - SmartScreen on; AutoRun/AutoPlay off; PowerShell script-block logging.
+       - RDP (remote connections) is turned off by the O&O config (M027), not
+         by the registry list.
 
 .EXAMPLE
     .\windows_setup.ps1
 
-    Runs every step.
+    Runs every step, asking before each irreversible action.
+
+.EXAMPLE
+    .\windows_setup.ps1 -Confirm:$false
+
+    Runs every step unattended, without the confirmation prompts.
 
 .EXAMPLE
     .\windows_setup.ps1 -WhatIf
@@ -109,7 +143,7 @@
 
 .NOTES
     Requirements: Windows 10/11 (Pro or above for Hyper-V and Sandbox),
-    Windows PowerShell 5.1 (the Appx module is unreliable under PowerShell 7),
+    Windows PowerShell 5.1 only (the Appx module is unreliable under PowerShell 7),
     Administrator, the in-box Windows modules it calls, winget (App Installer)
     for the package step, and internet access for the Adobe block list and
     O&O ShutUp10++. The O&O config is read from configs\ooshutup10 in this
@@ -117,6 +151,7 @@
 #>
 
 #Requires -Version 5.1
+#Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -182,12 +217,24 @@ $WingetPackages = @(
 #   Razer tweak's SearchOrderConfig is 1, not 0). Feature updates aren't
 #   deferred 365 days; the current feature version is pinned instead. The
 #   localhost WSUS cleanup and the UsoSvc start are left out.
-# - Copilot is removed as an app package only (no winget uninstall).
+# - Copilot is removed as app packages by exact name (no wildcard, no winget uninstall).
+# - CscService (Offline Files) is Disabled, not WinUtil's Manual.
 # - Explorer isn't restarted; sign out or restart to see Explorer changes.
 
 # Feature version to pin Windows Update to: the one installed now.
 $CurrentVersionKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-$TargetReleaseVersionInfo = [string](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'DisplayVersion')
+# DisplayVersion exists from 20H2; older builds only have ReleaseId.
+$TargetReleaseVersionInfo = ''
+foreach ($valueName in 'DisplayVersion', 'ReleaseId') {
+    $versionValue = Get-ItemProperty -LiteralPath $CurrentVersionKey -Name $valueName -ErrorAction SilentlyContinue
+    if ($null -ne $versionValue -and $versionValue.$valueName) {
+        $TargetReleaseVersionInfo = [string]$versionValue.$valueName
+        break
+    }
+}
+if (-not $TargetReleaseVersionInfo) {
+    Write-Warning 'Neither DisplayVersion nor ReleaseId found; the Windows Update release pin is skipped.'
+}
 $TargetProductVersion = 'Windows 10'
 if ([int](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'CurrentBuildNumber') -ge 22000) {
     $TargetProductVersion = 'Windows 11'
@@ -196,6 +243,10 @@ if ([int](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'CurrentBu
 # Registry values to set: @{ Path = 'HKCU:\...'; Name = '...'; Value = ...; Type = 'DWord' }
 # Type is a Microsoft.Win32.RegistryValueKind name (String, DWord, QWord, ...).
 # HKCU is the hive of the account running the script.
+# Optional fields: Restart = $true (needs a Windows restart to take effect),
+# Irreversible = $true (asks for confirmation first), ListEntry = $true (Name is
+# the preferred slot in a numbered list; an existing slot with the same Value is
+# reused, else the next free number is used).
 $RegistrySettings = @(
     # --- Essential Tweaks ---
 
@@ -238,7 +289,7 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'; Name = 'POWERSHELL_TELEMETRY_OPTOUT'; Value = '1'; Type = 'String' }
 
     # Windows Platform Binary Table (WPBT) - Disable
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name = 'DisableWpbtExecution'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name = 'DisableWpbtExecution'; Value = 1; Type = 'DWord'; Restart = $true }
 
     # --- Advanced Tweaks ---
 
@@ -251,12 +302,12 @@ $RegistrySettings = @(
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'LaunchTo'; Value = 1; Type = 'DWord' }
 
     # IPv6 - Set IPv4 as Preferred, tunnels off (0x20 + 0x01; plus adapter unbinding and Teredo off, below)
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'; Name = 'DisabledComponents'; Value = 0x21; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'; Name = 'DisabledComponents'; Value = 0x21; Type = 'DWord'; Restart = $true }
 
     # Microsoft Edge - Debloat
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate'; Name = 'CreateDesktopShortcutDefault'; Value = 0; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'PersonalizationReportingEnabled'; Value = 0; Type = 'DWord' }
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallBlocklist'; Name = '1'; Value = 'ofefcgjbeghpigppfmkologfjadafddi'; Type = 'String' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallBlocklist'; Name = '1'; Value = 'ofefcgjbeghpigppfmkologfjadafddi'; Type = 'String'; ListEntry = $true }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'ShowRecommendationsEnabled'; Value = 0; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'HideFirstRunExperience'; Value = 1; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'UserFeedbackAllowed'; Value = 0; Type = 'DWord' }
@@ -330,7 +381,7 @@ $RegistrySettings = @(
     @{ Path = 'HKCU:\Control Panel\Keyboard'; Name = 'InitialKeyboardIndicators'; Value = '2'; Type = 'String' }
 
     # S0 Sleep Network Connectivity - Off
-    @{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\f15576e8-98b7-4186-b944-eafa664402d9'; Name = 'ACSettingIndex'; Value = 0; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\f15576e8-98b7-4186-b944-eafa664402d9'; Name = 'ACSettingIndex'; Value = 0; Type = 'DWord' }
 
     # Scrollbars Always Visible - Off
     @{ Path = 'HKCU:\Control Panel\Accessibility'; Name = 'DynamicScrollbars'; Value = 1; Type = 'DWord' }
@@ -344,7 +395,7 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'HideRecommendedSection'; Value = 1; Type = 'DWord' }
 
     # Sticky Keys - Off
-    @{ Path = 'HKCU:\Control Panel\Accessibility\StickyKeys'; Name = 'Flags'; Value = 58; Type = 'DWord' }
+    @{ Path = 'HKCU:\Control Panel\Accessibility\StickyKeys'; Name = 'Flags'; Value = '58'; Type = 'String' }
 
     # Taskbar Centered Icons - On
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAl'; Value = 1; Type = 'DWord' }
@@ -381,9 +432,9 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'ShellSmartScreenLevel'; Value = 'Warn'; Type = 'String' }
 
     # Name resolution: LLMNR, mDNS and NetBIOS broadcast lookups off (NetBIOS P-node = point-to-point only)
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'EnableMulticast'; Value = 0; Type = 'DWord' }
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters'; Name = 'NodeType'; Value = 2; Type = 'DWord' }
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'; Name = 'EnableMDNS'; Value = 0; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'EnableMulticast'; Value = 0; Type = 'DWord'; Restart = $true }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters'; Name = 'NodeType'; Value = 2; Type = 'DWord'; Restart = $true }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'; Name = 'EnableMDNS'; Value = 0; Type = 'DWord'; Restart = $true }
 
     # DNS over HTTPS: allowed (2); 3 = require would break a VPN's own DNS server
     @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'DoHPolicy'; Value = 2; Type = 'DWord' }
@@ -391,8 +442,8 @@ $RegistrySettings = @(
     # LSA: NTLMv2 only, protected process (UEFI-locked: undoing it needs Microsoft's LSA Protected
     # Process Opt-out tool), legacy audit policy overridden by the subcategory settings
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'LmCompatibilityLevel'; Value = 5; Type = 'DWord' }
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'RunAsPPL'; Value = 1; Type = 'DWord' }
-    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'SCENoApplyLegacyAuditPolicy'; Value = 1; Type = 'DWord' }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'RunAsPPL'; Value = 1; Type = 'DWord'; Restart = $true; Irreversible = $true }
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'SCENoApplyLegacyAuditPolicy'; Value = 1; Type = 'DWord'; Restart = $true }
 
     # Auditing: command line in process creation events, Security log 192 MB (value in KB)
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'; Name = 'ProcessCreationIncludeCmdLine_Enabled'; Value = 1; Type = 'DWord' }
@@ -410,7 +461,7 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Name = 'fAllowToGetHelp'; Value = 0; Type = 'DWord' }
 
     # Print spooler: no remote RPC (local printing, e.g. Print to PDF, still works)
-    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers'; Name = 'RegisterSpoolerRemoteRpcEndPoint'; Value = 2; Type = 'DWord' }
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers'; Name = 'RegisterSpoolerRemoteRpcEndPoint'; Value = 2; Type = 'DWord'; Restart = $true }
 
     # SMB server signing required (for if the Server service is re-enabled)
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'; Name = 'RequireSecuritySignature'; Value = 1; Type = 'DWord' }
@@ -419,6 +470,13 @@ $RegistrySettings = @(
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings'; Name = 'Enabled'; Value = 0; Type = 'DWord' }
     @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Script Host\Settings'; Name = 'Enabled'; Value = 0; Type = 'DWord' }
 )
+
+if (-not $TargetReleaseVersionInfo) {
+    $releasePinNames = 'TargetReleaseVersion', 'ProductVersion', 'TargetReleaseVersionInfo'
+    $RegistrySettings = @($RegistrySettings | Where-Object {
+        $_.Path -ne 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -or $_.Name -notin $releasePinNames
+    })
+}
 
 # Registry values to delete: @{ Path = '...'; Name = '...' }
 $RemovedRegistryValues = @(
@@ -464,7 +522,7 @@ $ServiceStartupTypes = @(
     @{ Name = 'lfsvc'; StartupType = 'Disabled' }           # Location Tracking - Disable
     @{ Name = 'DiagTrack'; StartupType = 'Disabled' }       # Telemetry - Disable
     @{ Name = 'WerSvc'; StartupType = 'Disabled' }          # Telemetry - Disable
-    @{ Name = 'CscService'; StartupType = 'Disabled' }      # Services - Set to Manual
+    @{ Name = 'CscService'; StartupType = 'Disabled' }      # Services - Disabled (WinUtil: Manual)
     @{ Name = 'MapsBroker'; StartupType = 'Manual' }        # Services - Set to Manual
     @{ Name = 'StorSvc'; StartupType = 'Manual' }           # Services - Set to Manual
     @{ Name = 'SharedAccess'; StartupType = 'Manual' }      # Services - Set to Manual
@@ -509,7 +567,16 @@ $AuditSubcategories = @(
     @{ Name = 'Authentication Policy Change'; Guid = '{0CCE9230-69AE-11D9-BED3-505054503030}'; Success = $true; Failure = $false }
 )
 
-$PrivateNetworkInterfaces = @('vEthernet (NixHomelabDev)')
+# Network connection aliases (wildcards allowed) set to Private, since the Public
+# profile blocks all inbound traffic.
+$PrivateNetworkInterfaces = @(
+    'vEthernet (NixHomelabDev)'
+    'vEthernet (Default Switch)'
+    'vEthernet (WSL*)'
+)
+
+# Physical adapter names (wildcards allowed) that keep their own DNS servers.
+$DnsExcludedInterfaces = @()
 
 $DohServers = @(
     @{ Address = '1.1.1.1'; Template = 'https://cloudflare-dns.com/dns-query' }
@@ -520,7 +587,8 @@ $DohServers = @(
 $RemovedAppxPackages = @(
     'Microsoft.WidgetsPlatformRuntime'          # Widgets - Remove
     'MicrosoftWindows.Client.WebExperience'     # Widgets - Remove
-    '*Copilot*'                                 # Windows AI - Disable And Remove
+    'Microsoft.Copilot'                         # Windows AI - Disable And Remove
+    'Microsoft.Windows.Ai.Copilot.Provider'     # Windows AI - Disable And Remove
     'Microsoft.MicrosoftOfficeHub'              # Windows AI - Disable And Remove
 )
 
@@ -539,15 +607,29 @@ $AdobeBlockListUrl = 'https://raw.githubusercontent.com/Ruddernation-Designs/Ado
 $AdobeBlockListSha256 = '3C64183B4380385AA3C07F1DA743A94DB0642E172A1C49CE80AEBB2A5AC59709'
 
 # O&O ShutUp10++ (always the latest build, so its signing certificate's
-# subject and issuer are checked instead of a hash; update them if O&O
-# changes either) and the settings file it imports, exported from its File menu.
+# subject and issuer and a minimum version are checked instead of a hash;
+# update the three pins if O&O changes the certificate or to reject older
+# builds) and the settings file it imports, exported from its File menu.
 $ShutUp10Url = 'https://dl5.oo-software.com/files/ooshutup10/OOSU10.exe'
 $ShutUp10Signer = 'CN=O&O Software GmbH, O=O&O Software GmbH, L=Berlin, S=Berlin, C=DE'
 $ShutUp10Issuer = 'CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O="DigiCert, Inc.", C=US'
+$ShutUp10MinimumVersion = [version]'3.7'
 $ShutUp10ConfigPath = Join-Path $PSScriptRoot '..\..\configs\ooshutup10\ooshutup10.cfg'
 
 $script:Results = [System.Collections.Generic.List[object]]::new()
 $script:RestartNeeded = $false
+$script:StepWarnings = [System.Collections.Generic.List[string]]::new()
+
+function Add-StepWarning {
+    # Warns and marks the running step WARN in the summary.
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message
+    )
+
+    Write-Warning $Message
+    $script:StepWarnings.Add($Message)
+}
 
 function Invoke-SetupStep {
     param(
@@ -569,9 +651,15 @@ function Invoke-SetupStep {
         return
     }
 
+    $script:StepWarnings.Clear()
     try {
         & $Action
-        $script:Results.Add([pscustomobject]@{ Step = $Name; Status = 'OK'; Detail = '' })
+        if ($script:StepWarnings.Count -gt 0) {
+            $script:Results.Add([pscustomobject]@{ Step = $Name; Status = 'WARN'; Detail = $script:StepWarnings -join '; ' })
+        }
+        else {
+            $script:Results.Add([pscustomobject]@{ Step = $Name; Status = 'OK'; Detail = '' })
+        }
     }
     catch {
         Write-Warning "$Name failed: $($_.Exception.Message)"
@@ -615,11 +703,28 @@ function Disable-OptionalFeature {
     }
 }
 
+function Get-WingetPath {
+    # Not the PATH alias in the user-writable %LOCALAPPDATA%\Microsoft\WindowsApps: this script runs elevated.
+    $packages = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsApps'
+    $exe = Get-ChildItem -LiteralPath $packages -Directory -Filter 'Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe' -ErrorAction SilentlyContinue |
+        Sort-Object -Property { [version]($_.Name -split '_')[1] } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'winget.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $exe) {
+        throw 'winget.exe not found under Program Files\WindowsApps. Install App Installer from the Microsoft Store.'
+    }
+    return $exe
+}
+
 function Install-WingetPackage {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
-        [string]$Id
+        [string]$Id,
+
+        [Parameter(Mandatory)]
+        [string]$WingetPath
     )
 
     if (-not $PSCmdlet.ShouldProcess($Id, 'winget install')) {
@@ -636,7 +741,7 @@ function Install-WingetPackage {
         '--accept-package-agreements'
         '--disable-interactivity'
     )
-    & winget @wingetArgs
+    & $WingetPath @wingetArgs
     $exitCode = $LASTEXITCODE
 
     # 0x8A150061: already installed. 0x8A15002B: no applicable upgrade.
@@ -647,7 +752,37 @@ function Install-WingetPackage {
     }
 }
 
+function Get-ListEntryName {
+    # The name of the value in a numbered list key that already holds Value, else the next free number.
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+
+        [Parameter(Mandatory)]
+        [string]$Value
+    )
+
+    $key = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $key) {
+        return '1'
+    }
+    $highest = 0
+    foreach ($name in $key.GetValueNames()) {
+        if ("$($key.GetValue($name))" -ceq $Value) {
+            return $name
+        }
+        $number = 0
+        if ([int]::TryParse($name, [ref]$number) -and $number -gt $highest) {
+            $highest = $number
+        }
+    }
+    [string]($highest + 1)
+}
+
 function Set-RegistrySetting {
+    # ShouldContinue is deliberate: -Irreversible asks even though ConfirmImpact is not High; -Confirm:$false skips it.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidShouldContinueWithoutForce', '',
+        Justification = 'Skipped by -Confirm:$false, which sets $ConfirmPreference to None.')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
@@ -661,27 +796,49 @@ function Set-RegistrySetting {
         [object]$Value,
 
         [Parameter(Mandatory)]
-        [Microsoft.Win32.RegistryValueKind]$Type
+        [Microsoft.Win32.RegistryValueKind]$Type,
+
+        [switch]$Restart,
+
+        [switch]$Irreversible,
+
+        [switch]$ListEntry
     )
 
-    $current = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
-    if ($null -ne $current -and
-        "$($current.$Name)" -eq "$Value" -and
-        (Get-Item -LiteralPath $Path).GetValueKind($Name) -eq $Type) {
-        Write-Output "Already set: $Path\$Name"
-        return
+    if ($ListEntry) {
+        $Name = Get-ListEntryName -Path $Path -Value $Value
+    }
+
+    $key = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    $typeDiffers = $false
+    if ($null -ne $key -and $key.GetValueNames() -contains $Name) {
+        $typeDiffers = $key.GetValueKind($Name) -ne $Type
+        if (-not $typeDiffers -and "$($key.GetValue($Name))" -eq "$Value") {
+            Write-Output "Already set: $Path\$Name"
+            return
+        }
     }
 
     if (-not $PSCmdlet.ShouldProcess("$Path\$Name", "Set to '$Value' ($Type)")) {
+        return
+    }
+    if ($Irreversible -and $ConfirmPreference -ne 'None' -and
+        -not $PSCmdlet.ShouldContinue("$Path\$Name is hard or impossible to undo once active. Continue?", 'Irreversible change')) {
+        Add-StepWarning "Skipped (declined): $Path\$Name"
         return
     }
 
     if (-not (Test-Path -LiteralPath $Path)) {
         New-Item -Path $Path -Force | Out-Null
     }
+    if ($typeDiffers) {
+        Remove-ItemProperty -LiteralPath $Path -Name $Name
+    }
     New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
     Write-Output "Set: $Path\$Name = $Value"
-    $script:RestartNeeded = $true
+    if ($Restart) {
+        $script:RestartNeeded = $true
+    }
 }
 
 function Remove-RegistrySetting {
@@ -702,7 +859,6 @@ function Remove-RegistrySetting {
     if ($PSCmdlet.ShouldProcess("$Path\$Name", 'Delete registry value')) {
         Remove-ItemProperty -LiteralPath $Path -Name $Name
         Write-Output "Deleted: $Path\$Name"
-        $script:RestartNeeded = $true
     }
 }
 
@@ -719,7 +875,7 @@ function Set-ServiceStartupType {
 
     $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if ($null -eq $service) {
-        Write-Output "Not present: $Name"
+        Add-StepWarning "Not present: $Name"
         return
     }
     if ([string]$service.StartType -eq $StartupType) {
@@ -817,7 +973,7 @@ function Enable-WindowsUpdateTask {
                 $enabled++
             }
             catch {
-                Write-Warning "Could not enable ${taskName}: $($_.Exception.Message)"
+                Add-StepWarning "Could not enable ${taskName}: $($_.Exception.Message)"
             }
         }
     }
@@ -842,7 +998,8 @@ function Disable-AdapterIpv6 {
             continue
         }
         try {
-            Disable-NetAdapterBinding -Name $binding.Name -ComponentID 'ms_tcpip6'
+            # By description: -Name is wildcard-interpreted.
+            Disable-NetAdapterBinding -InterfaceDescription $binding.InterfaceDescription -ComponentID 'ms_tcpip6'
             Write-Output "Unbound: $($binding.Name)"
         }
         catch {
@@ -876,28 +1033,30 @@ function Set-AdobeHostsBlock {
 
     # Windows PowerShell 5.1 may not offer TLS 1.2 by default; GitHub requires it.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $response = Invoke-WebRequest -Uri $AdobeBlockListUrl -UseBasicParsing
-    $hash = (Get-FileHash -InputStream $response.RawContentStream -Algorithm SHA256).Hash
+    $response = Invoke-WebRequest -Uri $AdobeBlockListUrl -UseBasicParsing -TimeoutSec 60
+    $bytes = $response.RawContentStream.ToArray()
+    $hash = (Get-FileHash -InputStream ([System.IO.MemoryStream]::new($bytes)) -Algorithm SHA256).Hash
     if ($hash -ne $AdobeBlockListSha256) {
         throw "Adobe block list SHA-256 is $hash, expected $AdobeBlockListSha256; hosts not changed."
     }
 
-    $listText = [System.Text.Encoding]::ASCII.GetString($response.RawContentStream.ToArray())
+    $listText = [System.Text.Encoding]::ASCII.GetString($bytes)
     $entries = @(foreach ($line in $listText -split '\r?\n') {
         $line = $line.Trim()
         if ($line -eq '' -or $line.StartsWith('#')) {
             continue
         }
-        if ($line -notmatch '^0\.0\.0\.0\s+[A-Za-z0-9.-]+$') {
+        if ($line -notmatch '^0\.0\.0\.0\s+([A-Za-z0-9._-]+)(\s+#.*)?$') {
             throw "Unexpected line in the Adobe block list, hosts not changed: $line"
         }
-        $line
+        "0.0.0.0 $($Matches[1])"
     })
 
     $begin = '# BEGIN windows_setup.ps1: Adobe URL block list'
     $end = '# END windows_setup.ps1: Adobe URL block list'
-    $hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
-    # Latin-1 maps every byte to one character, so lines outside the block round-trip unchanged.
+    $hostsPath = Join-Path ([Environment]::SystemDirectory) 'drivers\etc\hosts'
+    # Latin-1 maps every byte to one character, so non-ASCII bytes outside the block survive.
+    # Line endings are normalised to CRLF and a trailing newline is added.
     $latin1 = [System.Text.Encoding]::GetEncoding(28591)
     $currentLines = [System.IO.File]::ReadAllLines($hostsPath, $latin1)
 
@@ -927,20 +1086,28 @@ function Set-AdobeHostsBlock {
         return
     }
 
-    [System.IO.File]::WriteAllLines($hostsPath, $desiredLines, $latin1)
-    Write-Output "Wrote $($entries.Count) domains to $hostsPath"
+    # Written beside hosts, then swapped in, so a failure never leaves a half-written file.
+    $tempPath = Join-Path (Split-Path -Parent $hostsPath) "hosts.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [System.IO.File]::WriteAllLines($tempPath, $desiredLines, $latin1)
+        [System.IO.File]::Replace($tempPath, $hostsPath, "$hostsPath.bak")
+    }
+    finally {
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Output "Wrote $($entries.Count) domains to $hostsPath (previous file: $hostsPath.bak)"
     & ipconfig.exe /flushdns | Out-Null
     if ($LASTEXITCODE -ne 0) {
         # hosts is already written; a stale cache clears on its own or at the next restart.
-        Write-Warning "ipconfig /flushdns failed (exit code $LASTEXITCODE)"
+        Add-StepWarning "ipconfig /flushdns failed (exit code $LASTEXITCODE)"
     }
 }
 
 function Block-RazerInstaller {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param()
 
-    $folder = Join-Path $env:SystemRoot 'Installer\Razer'
+    $folder = Join-Path ([Environment]::GetFolderPath('Windows')) 'Installer\Razer'
     if (-not $PSCmdlet.ShouldProcess($folder, 'Empty and deny Everyone write access')) {
         return
     }
@@ -998,12 +1165,12 @@ function Disable-Hibernation {
 }
 
 function Deny-StoreSearchDatabase {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param()
 
     $storeDb = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalState\store.db'
     if (-not (Test-Path -LiteralPath $storeDb)) {
-        Write-Output "Not found (open the Microsoft Store once, then re-run): $storeDb"
+        Add-StepWarning "Not found (open the Microsoft Store once, then re-run): $storeDb"
         return
     }
 
@@ -1019,7 +1186,7 @@ function Deny-StoreSearchDatabase {
 }
 
 function Disable-FolderTypeDiscovery {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param()
 
     $shell = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell'
@@ -1140,23 +1307,53 @@ function Set-DefenderNetworkCloudProtection {
     }
 }
 
+function Get-LocalPasswordPolicy {
+    # Reads the current policy with secedit, whose INI keys are the same in every Windows language.
+    $exportPath = Join-Path $env:TEMP "windows_setup_secpol_$([guid]::NewGuid().ToString('N')).inf"
+    try {
+        & secedit.exe /export /cfg $exportPath /areas SECURITYPOLICY | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "secedit /export failed (exit code $LASTEXITCODE)"
+        }
+        $text = Get-Content -LiteralPath $exportPath -Raw -Encoding Unicode
+    }
+    finally {
+        Remove-Item -LiteralPath $exportPath -Force -ErrorAction SilentlyContinue
+    }
+
+    $length = [regex]::Match($text, '(?m)^MinimumPasswordLength\s*=\s*(\d+)')
+    $threshold = [regex]::Match($text, '(?m)^LockoutBadCount\s*=\s*(\d+)')
+    if (-not $length.Success -or -not $threshold.Success) {
+        throw 'MinimumPasswordLength or LockoutBadCount missing from the secedit export'
+    }
+    [pscustomobject]@{
+        MinimumLength    = [int]$length.Groups[1].Value
+        LockoutThreshold = [int]$threshold.Groups[1].Value
+    }
+}
+
 function Set-PasswordPolicy {
-    # Stricter existing values are kept.
+    # Stricter existing values are kept; if they can't be read, nothing is changed.
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
     $minimumLength = 14
     $lockoutThreshold = 10
 
-    # A threshold that doesn't parse ("Never") needs setting.
-    $text = (& net.exe accounts) -join "`n"
-    $lengthMatch = [regex]::Match($text, '(?m)^\s*Minimum password length[:\s]+(\d+)\s*$')
-    $thresholdMatch = [regex]::Match($text, '(?m)^\s*Lockout threshold[:\s]+(\d+)\s*$')
+    try {
+        $current = Get-LocalPasswordPolicy
+    }
+    catch {
+        Add-StepWarning "Could not read the current password policy, left as it is: $($_.Exception.Message)"
+        return
+    }
+
+    # A lockout threshold of 0 means never lock out, which needs setting.
     $netArgs = [System.Collections.Generic.List[string]]::new()
-    if (-not $lengthMatch.Success -or [int]$lengthMatch.Groups[1].Value -lt $minimumLength) {
+    if ($current.MinimumLength -lt $minimumLength) {
         $netArgs.Add("/minpwlen:$minimumLength")
     }
-    if (-not $thresholdMatch.Success -or [int]$thresholdMatch.Groups[1].Value -lt 1 -or [int]$thresholdMatch.Groups[1].Value -gt $lockoutThreshold) {
+    if ($current.LockoutThreshold -lt 1 -or $current.LockoutThreshold -gt $lockoutThreshold) {
         $netArgs.Add("/lockoutthreshold:$lockoutThreshold")
     }
     if ($netArgs.Count -eq 0) {
@@ -1227,7 +1424,7 @@ function Set-SmbClientHardening {
     $changes = @{}
     foreach ($name in 'RequireSecuritySignature', 'BlockNTLM', 'RequireEncryption') {
         if ($configuration.PSObject.Properties.Name -notcontains $name) {
-            Write-Output "Not supported on this build: SMB client $name"
+            Add-StepWarning "Not supported on this build: SMB client $name"
         }
         elseif ($configuration.$name -eq $true) {
             Write-Output "Already set: SMB client $name"
@@ -1279,25 +1476,29 @@ function Set-FirewallHardening {
     }
 
     # An unidentified network may revert to Public after a reboot; re-running puts it back.
-    foreach ($alias in $PrivateNetworkInterfaces) {
-        try {
-            $connection = Get-NetConnectionProfile -InterfaceAlias $alias -ErrorAction SilentlyContinue
-            if ($null -eq $connection) {
-                Write-Output "Not present: $alias"
-                continue
-            }
-            if ([string]$connection.NetworkCategory -eq 'Private') {
-                Write-Output "Already set: $alias is Private"
-                continue
-            }
-            if ($PSCmdlet.ShouldProcess($alias, 'Set network category to Private')) {
-                Set-NetConnectionProfile -InterfaceAlias $alias -NetworkCategory Private
-                Write-Output "Set: $alias is Private"
-            }
+    $connections = @(Get-NetConnectionProfile)
+    foreach ($pattern in $PrivateNetworkInterfaces) {
+        $matching = @($connections | Where-Object { $_.InterfaceAlias -like $pattern })
+        if ($matching.Count -eq 0) {
+            Write-Output "Not present: $pattern"
+            continue
         }
-        catch {
-            Write-Warning "Network category of $alias failed: $($_.Exception.Message)"
-            $failed.Add($alias)
+        foreach ($connection in $matching) {
+            $alias = $connection.InterfaceAlias
+            try {
+                if ([string]$connection.NetworkCategory -eq 'Private') {
+                    Write-Output "Already set: $alias is Private"
+                    continue
+                }
+                if ($PSCmdlet.ShouldProcess($alias, 'Set network category to Private')) {
+                    Set-NetConnectionProfile -InterfaceIndex $connection.InterfaceIndex -NetworkCategory Private
+                    Write-Output "Set: $alias is Private"
+                }
+            }
+            catch {
+                Write-Warning "Network category of $alias failed: $($_.Exception.Message)"
+                $failed.Add($alias)
+            }
         }
     }
     if ($failed.Count -gt 0) {
@@ -1352,6 +1553,10 @@ function Set-DohSetting {
     $addresses = @($DohServers | ForEach-Object { $_.Address })
     $adapters = @(Get-NetAdapter -Physical | Where-Object -Property Status -NE -Value 'Not Present')
     foreach ($adapter in $adapters) {
+        if (@($DnsExcludedInterfaces | Where-Object { $adapter.Name -like $_ }).Count -gt 0) {
+            Write-Output "Excluded: $($adapter.Name)"
+            continue
+        }
         try {
             # Per-adapter DoH registry layout is community-documented, not an official API.
             # Written before the DNS servers, so a failure leaves the servers unchanged.
@@ -1391,8 +1596,9 @@ function Import-ShutUp10Config {
         return
     }
 
-    # The folder is created already restricted to SYSTEM and Administrators, so
-    # nothing unelevated can swap the exe or plant a DLL beside it.
+    # The folder is created already restricted to SYSTEM and Administrators, under
+    # %ProgramData% rather than the user's %TEMP%, so nothing unelevated can swap
+    # the exe, rename the folder or plant a DLL beside it.
     $acl = [System.Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
@@ -1400,25 +1606,26 @@ function Import-ShutUp10Config {
             [System.Security.Principal.SecurityIdentifier]::new($sid), 'FullControl',
             'ContainerInherit, ObjectInherit', 'None', 'Allow'))
     }
-    $folder = Join-Path $env:TEMP "windows_setup_oosu10_$([guid]::NewGuid().ToString('N'))"
-    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        [System.IO.Directory]::CreateDirectory($folder, $acl) | Out-Null
-    }
-    else {
-        [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($folder), $acl)
-    }
+    $folder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "windows_setup_oosu10_$([guid]::NewGuid().ToString('N'))"
+    [System.IO.Directory]::CreateDirectory($folder, $acl) | Out-Null
 
     try {
         $exe = Join-Path $folder 'OOSU10.exe'
         # TLS 1.2 for 5.1; no progress bar, which slows 5.1 downloads badly.
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $ShutUp10Url -OutFile $exe -UseBasicParsing
+        Invoke-WebRequest -Uri $ShutUp10Url -OutFile $exe -UseBasicParsing -TimeoutSec 300
 
+        $pinHint = 'Update the $ShutUp10Signer, $ShutUp10Issuer and $ShutUp10MinimumVersion pins in the configuration section of this script if O&O changed them.'
         $signature = Get-AuthenticodeSignature -LiteralPath $exe
         $signer = $signature.SignerCertificate
         if ($signature.Status -ne 'Valid' -or $signer.Subject -cne $ShutUp10Signer -or $signer.Issuer -cne $ShutUp10Issuer) {
-            throw "OOSU10.exe signature is $($signature.Status) ($($signer.Subject), issued by $($signer.Issuer)); not run."
+            throw "OOSU10.exe signature is $($signature.Status) ($($signer.Subject), issued by $($signer.Issuer)); not run. $pinHint"
+        }
+        $versionInfo = (Get-Item -LiteralPath $exe).VersionInfo
+        $version = [version]::new($versionInfo.FileMajorPart, $versionInfo.FileMinorPart)
+        if ($version -lt $ShutUp10MinimumVersion) {
+            throw "OOSU10.exe is version $version, older than $ShutUp10MinimumVersion; not run. $pinHint"
         }
 
         # A GUI app: Start-Process -Wait, since & would not wait for it.
@@ -1438,31 +1645,68 @@ function Import-ShutUp10Config {
     }
 }
 
+function Remove-OldTempItem {
+    # Deletes a top-level item written before the cutoff; links are never followed or deleted.
+    # Returns 1 if the item was left in place, else 0. Clear-TempFolder gates it with ShouldProcess.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only called from Clear-TempFolder, which gates the folder with ShouldProcess.')]
+    param(
+        [Parameter(Mandatory)]
+        [System.IO.FileSystemInfo]$Item,
+
+        [Parameter(Mandatory)]
+        [datetime]$Cutoff
+    )
+
+    if (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $Item.LastWriteTime -gt $Cutoff) {
+        return 1
+    }
+    try {
+        if ($Item.PSIsContainer) {
+            # rd does not follow junctions, unlike a recursive Remove-Item racing a swapped folder.
+            $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+            $rd = Start-Process -FilePath $cmd -ArgumentList "/d /c rd /s /q `"$($Item.FullName)`"" `
+                -Wait -PassThru -WindowStyle Hidden
+            if ($rd.ExitCode -ne 0) {
+                return 1
+            }
+        }
+        else {
+            Remove-Item -LiteralPath $Item.FullName -Force
+        }
+        return 0
+    }
+    catch {
+        # In use, locked or read-only; left for a later run.
+        return 1
+    }
+}
+
 function Clear-TempFolder {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param()
 
-    foreach ($folder in $env:TEMP, (Join-Path $env:SystemRoot 'Temp')) {
-        if (-not $PSCmdlet.ShouldProcess($folder, 'Delete contents')) {
+    $cutoff = (Get-Date).AddHours(-24)
+    foreach ($folder in $env:TEMP, (Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp')) {
+        if (-not $folder) {
+            Add-StepWarning 'A temp folder variable is empty; skipped.'
+            continue
+        }
+        $fullPath = [System.IO.Path]::GetFullPath($folder)
+        $isRoot = $fullPath.TrimEnd('\') -eq [System.IO.Path]::GetPathRoot($fullPath).TrimEnd('\')
+        $isLink = (Get-Item -LiteralPath $fullPath -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint
+        if ($isRoot -or $isLink) {
+            Add-StepWarning "Refusing to empty ${fullPath}: it is a drive root or a link."
+            continue
+        }
+        if (-not $PSCmdlet.ShouldProcess($fullPath, 'Delete items not written in the last 24 hours')) {
             continue
         }
         $skipped = 0
-        foreach ($item in Get-ChildItem -LiteralPath $folder -Force) {
-            try {
-                if ($item.PSIsContainer) {
-                    # .NET deletes a junction or symlink itself, never what it points to.
-                    [System.IO.Directory]::Delete($item.FullName, $true)
-                }
-                else {
-                    Remove-Item -LiteralPath $item.FullName -Force
-                }
-            }
-            catch {
-                # In use, locked or read-only; left for a later run.
-                $skipped++
-            }
+        foreach ($item in Get-ChildItem -LiteralPath $fullPath -Force) {
+            $skipped += Remove-OldTempItem -Item $item -Cutoff $cutoff
         }
-        Write-Output "Emptied: $folder ($skipped items in use or read-only, skipped)"
+        Write-Output "Cleaned: $fullPath ($skipped items recent, in use, read-only or links, left)"
     }
 }
 
@@ -1518,13 +1762,11 @@ if ($WingetPackages.Count -eq 0) {
     $wingetSkip = 'no packages listed'
 }
 Invoke-SetupStep -Name 'winget packages' -SkipReason $wingetSkip -Action {
-    if (-not (Get-Command -Name winget -CommandType Application -ErrorAction SilentlyContinue)) {
-        throw 'winget not found. Install App Installer from the Microsoft Store.'
-    }
+    $wingetPath = Get-WingetPath
     $failed = [System.Collections.Generic.List[string]]::new()
     foreach ($id in $WingetPackages) {
         try {
-            Install-WingetPackage -Id $id
+            Install-WingetPackage -Id $id -WingetPath $wingetPath
         }
         catch {
             Write-Warning $_.Exception.Message
@@ -1535,6 +1777,8 @@ Invoke-SetupStep -Name 'winget packages' -SkipReason $wingetSkip -Action {
         throw "failed to install: $($failed -join ', ')"
     }
 }
+
+Invoke-SetupStep -Name 'O&O ShutUp10++ settings - Import' -Action { Import-ShutUp10Config }
 
 $registrySkip = ''
 if ($RegistrySettings.Count -eq 0 -and $RemovedRegistryValues.Count -eq 0) {
@@ -1622,7 +1866,6 @@ Invoke-SetupStep -Name 'Audit policy - Set' -Action { Set-AuditPolicy }
 Invoke-SetupStep -Name 'SMB client hardening - Set' -Action { Set-SmbClientHardening }
 Invoke-SetupStep -Name 'Firewall hardening - Set' -Action { Set-FirewallHardening }
 Invoke-SetupStep -Name 'DNS over HTTPS (Cloudflare) - Set' -Action { Set-DohSetting }
-Invoke-SetupStep -Name 'O&O ShutUp10++ settings - Import' -Action { Import-ShutUp10Config }
 Invoke-SetupStep -Name 'Temporary files - Remove' -Action { Clear-TempFolder }
 
 Write-Output ''
@@ -1631,6 +1874,10 @@ $script:Results |
     Format-Table -AutoSize -Property Step, Status, Detail |
     Out-String |
     Write-Output
+
+if ($WhatIfPreference) {
+    Write-Output 'WhatIf: nothing was changed.'
+}
 
 if ($script:RestartNeeded) {
     Write-Warning 'Restart Windows to apply every change.'
