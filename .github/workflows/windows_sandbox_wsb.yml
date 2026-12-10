@@ -1,4 +1,4 @@
-name: windows-sandbox-wsb
+name: windows_sandbox_wsb
 
 on:
   push:
@@ -6,11 +6,16 @@ on:
     paths:
       - "configs/windows_sandbox/**"
       - ".github/workflows/windows_sandbox_wsb.yml"
+      - "lefthook.yml"
   pull_request:
     paths:
       - "configs/windows_sandbox/**"
       - ".github/workflows/windows_sandbox_wsb.yml"
+      - "lefthook.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,8 +23,11 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Check windows_sandbox.wsb is up to date with sandbox_setup.ps1
         run: ./configs/windows_sandbox/build_wsb.sh --check
