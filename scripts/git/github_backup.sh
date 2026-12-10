@@ -10,9 +10,16 @@
 # All git traffic goes over HTTPS using gh's credentials (never SSH), whatever
 # gh's git_protocol setting is.
 #
-# Requirements: gh (authenticated), git, 7z, jq, setsid (util-linux)
+# Git LFS objects are fetched when git-lfs is installed;
+# submodules are fetched best effort. Both only warn when they fail. Symlinks
+# are stored as links, not followed. The archive is built under a temporary
+# name and only renamed once it passes `7z t`.
+#
+# Requirements: gh (authenticated), git, 7z, setsid (util-linux);
+#               git-lfs (optional, for repos that use LFS)
 #
 set -euo pipefail
+umask 077
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -39,13 +46,21 @@ Environment:
 Before cloning it checks that gh can see everything: token scopes, org
 membership/SSO, and listed vs reported repo counts. Every problem is listed and
 the run aborts; for org access try `gh auth refresh -s read:org`. It also aborts
-if the archive (github-backup-<UTC timestamp>.7z) already exists. At most 1000
+if the archive (github-backup-<UTC timestamp>.7z) already exists. At most 5000
 repos per owner are listed (a warning is printed if the limit is hit).
+Owners must match [A-Za-z0-9-]+; duplicates are ignored (case-insensitive), and
+the ignore list is case-insensitive.
 
-The finished archive is verified with `7z t` and made chmod 600.
+Git LFS objects (all of them) are fetched when git-lfs is installed. Submodules are fetched over HTTPS only. A failure in either is a
+warning listed at the end, not a failed repo. Symlinks are stored as links.
+
+The archive is created with mode 600 under a temporary name, verified with
+`7z t`, and only then renamed to its final name.
 Exits 1 if any repo failed; the archive is still created from the rest.
 
-Requirements: gh (authenticated), git, 7z, jq, setsid (util-linux).
+Requirements: gh (authenticated), git, 7z, setsid (util-linux); git-lfs is
+optional (without it, repos that use LFS are backed up with pointer files only
+and listed as warnings).
 
 Options:
   -h, --help          Show this help.
@@ -100,6 +115,22 @@ if [[ ${#OWNER_LIST[@]} -eq 0 ]]; then
   exit 1
 fi
 
+# Validate each owner and drop case-insensitive duplicates (they would share a folder).
+declare -A seen_owners=()
+unique_owners=()
+for owner in "${OWNER_LIST[@]}"; do
+  if [[ ! "$owner" =~ ^[A-Za-z0-9-]+$ ]]; then
+    echo "Error: invalid owner '$owner' (allowed: letters, digits, '-')." >&2
+    exit 1
+  fi
+  if [[ -n "${seen_owners[${owner,,}]:-}" ]]; then
+    continue
+  fi
+  seen_owners["${owner,,}"]=1
+  unique_owners+=("$owner")
+done
+OWNER_LIST=("${unique_owners[@]}")
+
 # Repos to skip, as "owner/name".
 IGNORE_LIST=()
 
@@ -116,16 +147,22 @@ ARCHIVE_NAME="github-backup-${TIMESTAMP}.7z"
 # Sanity checks
 # ---------------------------------------------------------------------------
 
-for cmd in gh git 7z jq setsid; do
+for cmd in gh git 7z setsid; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Error: required command '$cmd' not found in PATH." >&2
     exit 1
   fi
 done
 
-if ! gh auth status >/dev/null 2>&1; then
+if ! gh auth status --hostname github.com >/dev/null 2>&1; then
   echo "Error: gh is not authenticated. Run 'gh auth login' first." >&2
   exit 1
+fi
+
+# Optional: LFS objects can only be fetched when git-lfs is installed.
+HAVE_LFS=false
+if git lfs version >/dev/null 2>&1; then
+  HAVE_LFS=true
 fi
 
 # Fail fast, before the slow clone loop.
@@ -137,6 +174,7 @@ if [[ ! -w "$OUTPUT_DIR" ]]; then
 fi
 
 ARCHIVE_PATH="${OUTPUT_DIR}/${ARCHIVE_NAME}"
+TMP_ARCHIVE="${OUTPUT_DIR}/.partial-${ARCHIVE_NAME}"
 
 if [[ -e "$ARCHIVE_PATH" ]]; then
   echo "Error: archive already exists: $ARCHIVE_PATH" >&2
@@ -179,9 +217,11 @@ unset password_confirm
 # GIT_CONFIG_* so it covers every git command below (fetch, submodules) without
 # touching the user's git config: gh is the only credential helper for
 # github.com, and SSH-style github.com URLs (e.g. in .gitmodules) become HTTPS.
+# Only the https transport is allowed (so a submodule cannot use file:// or
+# ssh://), and a transfer below 1000 B/s for 60 s is aborted instead of hanging.
 # ---------------------------------------------------------------------------
 
-export GIT_CONFIG_COUNT=4
+export GIT_CONFIG_COUNT=8
 export GIT_CONFIG_KEY_0='credential.https://github.com.helper'
 export GIT_CONFIG_VALUE_0=''
 export GIT_CONFIG_KEY_1='credential.https://github.com.helper'
@@ -190,6 +230,14 @@ export GIT_CONFIG_KEY_2='url.https://github.com/.insteadOf'
 export GIT_CONFIG_VALUE_2='git@github.com:'
 export GIT_CONFIG_KEY_3='url.https://github.com/.insteadOf'
 export GIT_CONFIG_VALUE_3='ssh://git@github.com/'
+export GIT_CONFIG_KEY_4='protocol.allow'
+export GIT_CONFIG_VALUE_4='never'
+export GIT_CONFIG_KEY_5='protocol.https.allow'
+export GIT_CONFIG_VALUE_5='always'
+export GIT_CONFIG_KEY_6='http.lowSpeedLimit'
+export GIT_CONFIG_VALUE_6='1000'
+export GIT_CONFIG_KEY_7='http.lowSpeedTime'
+export GIT_CONFIG_VALUE_7='60'
 
 # Never fall back to an interactive username/password prompt.
 export GIT_TERMINAL_PROMPT=0
@@ -202,10 +250,11 @@ echo "Validating gh access..."
 
 ACCESS_ERRORS=()
 
-if ! AUTH_USER="$(gh api user --jq '.login')"; then
+if ! auth_info="$(gh api user --jq '"\(.login) \(.public_repos) \(.total_private_repos // "")"')"; then
   echo "Error: 'gh api user' failed; cannot identify the authenticated user." >&2
   exit 1
 fi
+read -r AUTH_USER AUTH_PUBLIC AUTH_PRIVATE <<< "$auth_info" || true
 
 # Classic OAuth tokens (gh auth login) report their scopes in this header.
 # Fine-grained PATs / GITHUB_TOKEN don't; the repo count cross-check below
@@ -267,11 +316,8 @@ for owner in "${OWNER_LIST[@]}"; do
     }
     read -r EXPECTED_PUBLIC["$owner"] EXPECTED_PRIVATE["$owner"] <<< "$org_counts" || true
   elif [[ "${owner,,}" == "${AUTH_USER,,}" ]]; then
-    user_counts="$(gh api user --jq '"\(.public_repos) \(.total_private_repos // "")"')" || {
-      ACCESS_ERRORS+=("$owner: 'gh api user' failed")
-      continue
-    }
-    read -r EXPECTED_PUBLIC["$owner"] EXPECTED_PRIVATE["$owner"] <<< "$user_counts" || true
+    EXPECTED_PUBLIC["$owner"]="$AUTH_PUBLIC"
+    EXPECTED_PRIVATE["$owner"]="${AUTH_PRIVATE:-}"
   else
     echo "WARNING: $owner is another user's account (gh is logged in as $AUTH_USER); only its public repos can be backed up." >&2
     EXPECTED_PUBLIC["$owner"]="$(gh api "users/$owner" --jq '.public_repos')" || true
@@ -290,6 +336,7 @@ echo "gh access OK (logged in as $AUTH_USER${TOKEN_SCOPES:+, scopes: $TOKEN_SCOP
 # Build repo list
 # ---------------------------------------------------------------------------
 
+REPO_LIMIT=5000
 ALL_REPOS=()
 
 for owner in "${OWNER_LIST[@]}"; do
@@ -297,7 +344,7 @@ for owner in "${OWNER_LIST[@]}"; do
 
   LIST_ARGS=(
     repo list "$owner"
-    --limit 1000
+    --limit "$REPO_LIMIT"
     --json 'nameWithOwner,visibility'
     --jq '.[] | "\(.visibility) \(.nameWithOwner)"'
   )
@@ -340,8 +387,8 @@ for owner in "${OWNER_LIST[@]}"; do
     continue
   fi
 
-  if [[ ${#owner_repos[@]} -eq 1000 ]]; then
-    echo "WARNING: hit --limit 1000 for $owner; some repos may be missing from the backup." >&2
+  if [[ ${#owner_repos[@]} -ge $REPO_LIMIT ]]; then
+    echo "WARNING: hit the $REPO_LIMIT repo limit for $owner; some repos may be missing from the backup." >&2
   fi
 
   ALL_REPOS+=("${owner_repos[@]}")
@@ -365,7 +412,7 @@ for repo in "${ALL_REPOS[@]}"; do
 
   for ignored in "${IGNORE_LIST[@]}"; do
     [[ -z "$ignored" ]] && continue
-    if [[ "$repo" == "$ignored" ]]; then
+    if [[ "${repo,,}" == "${ignored,,}" ]]; then
       skip=true
       break
     fi
@@ -392,18 +439,29 @@ fi
 WORKDIR="$(mktemp -d -t gh-backup.XXXXXXXX)"
 echo "Using temp dir: $WORKDIR"
 
+free_kb="$(df -Pk -- "$WORKDIR" | awk 'NR == 2 {print $4}')" || free_kb=""
+if [[ "$free_kb" =~ ^[0-9]+$ ]] && ((free_kb < 1048576)); then
+  echo "WARNING: less than 1 GiB free in $WORKDIR; the clones may not fit." >&2
+fi
+
 cleanup() {
   echo "Cleaning up temp dir: $WORKDIR"
   rm -rf -- "${WORKDIR:?}"
+  rm -f -- "$TMP_ARCHIVE"
 }
 
 trap cleanup EXIT
 
 FAILED=()
+WARNINGS=()
+
+# prepare_repo exits with 1 on failure, otherwise the sum of these bits.
+PREP_SUBMODULES=2
+PREP_LFS=4
 
 # ---------------------------------------------------------------------------
 # Prepare a single cloned repo: fetch every tag, materialise a local branch
-# for every remote branch, pull in submodules.
+# for every remote branch, pull in submodules and LFS objects.
 #
 # Runs in a subshell so `cd` stays scoped. Each critical step needs `|| exit 1`
 # because `set -e` is off inside a function called as an `if !` condition.
@@ -416,29 +474,55 @@ prepare_repo() {
     echo "Fetching all tags..."
     git fetch origin --tags --force || exit 1
 
+    local status=0
+
     # Best effort: a submodule that cannot be fetched (removed remote, no
     # access) must not fail the parent repo, which is still fully backed up.
     # A no-op (exit 0) when the repo has no .gitmodules.
-    git submodule update --init --recursive || true
+    if ! git submodule update --init --recursive; then
+      echo "WARNING: submodules could not be fetched" >&2
+      status=$((status | PREP_SUBMODULES))
+    fi
+
+    # A no-op in a repo without LFS objects. LFS may be used on any branch or
+    # tag, not only at HEAD.
+    if [[ "$HAVE_LFS" == true ]]; then
+      echo "Fetching all LFS objects..."
+      if ! git lfs fetch --all; then
+        echo "WARNING: LFS objects could not be fetched" >&2
+        status=$((status | PREP_LFS))
+      fi
+    else
+      local -a tips
+      mapfile -t tips < <(git for-each-ref --format='%(objectname)' refs/heads refs/remotes refs/tags)
+      if ((${#tips[@]} > 0)) &&
+        git grep -q -e 'filter=lfs' "${tips[@]}" -- ':(glob)**/.gitattributes' 2>/dev/null; then
+        echo "WARNING: repo uses Git LFS but git-lfs is not installed" >&2
+        status=$((status | PREP_LFS))
+      fi
+    fi
 
     echo "Creating local branches..."
 
-    local -a remote_branches
-    mapfile -t remote_branches < <(
-      git for-each-ref --format='%(refname:short)' refs/remotes/origin
-    )
+    local refs
+    refs="$(git for-each-ref --format='%(refname)' refs/remotes/origin)" || exit 1
 
-    local remote_branch branch
-    for remote_branch in "${remote_branches[@]}"; do
-      [[ "$remote_branch" == "origin/HEAD" ]] && continue
-      branch="${remote_branch#origin/}"
+    local -a remote_refs
+    mapfile -t remote_refs <<< "$refs"
+
+    local remote_ref branch
+    for remote_ref in "${remote_refs[@]}"; do
+      # origin/HEAD is a symbolic ref, not a branch.
+      [[ -z "$remote_ref" || "$remote_ref" == refs/remotes/origin/HEAD ]] && continue
+      branch="${remote_ref#refs/remotes/origin/}"
       git show-ref --verify --quiet "refs/heads/$branch" && continue
       # Best effort: an unusable ref name only costs that one local branch,
       # and the remote-tracking ref is still in the archive.
-      git branch --track "$branch" "$remote_branch" >/dev/null 2>&1 || true
+      git branch --track "$branch" "$remote_ref" >/dev/null 2>&1 || true
     done
 
     echo "Repository ready."
+    exit "$status"
   )
 }
 
@@ -462,15 +546,30 @@ for repo in "${REPOS[@]}"; do
     continue
   fi
 
-  if ! prepare_repo "$dest"; then
+  prepare_status=0
+  prepare_repo "$dest" || prepare_status=$?
+  if ((prepare_status & 1 || prepare_status > 7)); then
     echo "WARNING: failed to prepare $repo" >&2
     FAILED+=("$repo")
+    continue
+  fi
+  if ((prepare_status & PREP_SUBMODULES)); then
+    WARNINGS+=("$repo: submodules not fetched")
+  fi
+  if ((prepare_status & PREP_LFS)); then
+    WARNINGS+=("$repo: LFS objects not backed up")
   fi
 done
 
 # ---------------------------------------------------------------------------
-# Failed repos summary
+# Failed repos and warnings summary
 # ---------------------------------------------------------------------------
+
+if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+  echo >&2
+  echo "Backed up, but incomplete:" >&2
+  printf '  %s\n' "${WARNINGS[@]}" >&2
+fi
 
 if [[ ${#FAILED[@]} -gt 0 ]]; then
   echo >&2
@@ -494,23 +593,25 @@ echo "Creating archive: $ARCHIVE_PATH"
 # 7z reads the password from stdin rather than a -p<password> argument, so it
 # never shows in the process list. setsid detaches 7z from the terminal, which
 # it would otherwise prompt on instead of reading stdin. 7z asks twice on create.
+# -snl stores symlinks as links instead of following them. The archive is built
+# under a temporary name (removed by the cleanup trap on failure) and renamed
+# only after it verifies; umask 077 keeps it private (mode 600) throughout.
 if ! (
   cd -- "$WORKDIR" &&
     printf '%s\n' "$ARCHIVE_PASSWORD" "$ARCHIVE_PASSWORD" |
-    setsid -w 7z a -t7z -mx=9 -mhe=on -p "$ARCHIVE_PATH" .
+    setsid -w 7z a -t7z -mx=9 -mhe=on -snl -p "$TMP_ARCHIVE" .
 ); then
   echo "Error: failed to create archive: $ARCHIVE_PATH" >&2
   exit 1
 fi
 
 echo "Verifying archive..."
-if ! printf '%s\n' "$ARCHIVE_PASSWORD" | setsid -w 7z t "$ARCHIVE_PATH" >/dev/null; then
+if ! printf '%s\n' "$ARCHIVE_PASSWORD" | setsid -w 7z t "$TMP_ARCHIVE" >/dev/null; then
   echo "Error: archive failed verification: $ARCHIVE_PATH" >&2
   exit 1
 fi
 
-# Backups of private repos should not be world-readable at rest.
-chmod 600 -- "$ARCHIVE_PATH"
+mv -- "$TMP_ARCHIVE" "$ARCHIVE_PATH"
 
 echo
 echo "Done."
