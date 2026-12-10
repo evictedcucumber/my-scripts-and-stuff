@@ -11,7 +11,7 @@
     flake-utils,
     ...
   }:
-    flake-utils.lib.eachSystem flake-utils.lib.allSystems (system: let
+    flake-utils.lib.eachSystem ["x86_64-linux"] (system: let
       pkgs = import nixpkgs {
         inherit system;
         overlays = [my-nixpkgs.overlays.default];
@@ -24,7 +24,6 @@
         packages = with pkgs; [
           gh
           git
-          jq
           lefthook
           p7zip
           powershell
@@ -32,7 +31,7 @@
           util-linux
         ];
         shellHook = ''
-          lefthook install
+          if git rev-parse --git-dir >/dev/null 2>&1; then lefthook install; fi
         '';
       };
     });
