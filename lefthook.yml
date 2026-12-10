@@ -1,21 +1,35 @@
+# Hooks lint the working tree, so each one refuses staged files that also have
+# unstaged changes.
 pre-commit:
   parallel: true
   commands:
     shellcheck:
       glob: "{scripts,configs}/**/*.sh"
-      run: shellcheck -x {staged_files}
-    windows-sandbox-wsb:
+      run: |
+        git diff --quiet -- {staged_files} || { echo "Error: stage or stash unstaged changes to the files being committed" >&2; exit 1; }
+        shellcheck -x {staged_files}
+    windows_sandbox_wsb:
       # windows_sandbox.wsb embeds sandbox_setup.ps1; fail if it wasn't regenerated.
       glob: "configs/windows_sandbox/*"
-      run: ./configs/windows_sandbox/build_wsb.sh --check
+      run: |
+        git diff --quiet -- configs/windows_sandbox/ || { echo "Error: stage or stash unstaged changes in configs/windows_sandbox/" >&2; exit 1; }
+        ./configs/windows_sandbox/build_wsb.sh --check
     psscriptanalyzer:
       glob: "{scripts,configs}/**/*.ps1"
       run: |
-        pwsh -NoProfile -NonInteractive -Command '& {
-          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
-            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+        git diff --quiet -- {staged_files} || { echo "Error: stage or stash unstaged changes to the files being committed" >&2; exit 1; }
+        printf '%s\n' {staged_files} | pwsh -NoProfile -NonInteractive -Command '
+          $files = @($input)
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object Version -eq "1.25.0")) {
+            try {
+              Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Force -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
+            } catch {
+              [Console]::Error.WriteLine("Error: PSScriptAnalyzer 1.25.0 is missing and could not be installed. Install it once while online: Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser")
+              exit 1
+            }
           }
-          $results = $args | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Warning,Error }
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0
+          $results = $files | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Warning,Error }
           $results | Format-Table -AutoSize
           if ($results) { exit 1 }
-        }' {staged_files}
+        '
