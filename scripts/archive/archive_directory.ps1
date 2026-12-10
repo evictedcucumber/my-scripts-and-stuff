@@ -16,6 +16,14 @@
     The archive is named <YYYY-MM-DD>.7z using today's local date. If that name
     already exists a _2, _3, ... suffix is added, unless -Force is given.
 
+    The archive is first written under a temporary name next to the target and
+    verified with `7z t`. Only then is it moved into place (replacing an
+    existing archive with -Force). On any failure the temporary file is deleted
+    and an existing archive is left untouched. A 7-Zip warning (exit 1, e.g.
+    locked files skipped) counts as a failure.
+
+    Symbolic links and junctions are stored as links (7-Zip -snl), not followed.
+
     Supports -WhatIf and -Confirm.
 
 .PARAMETER Path
@@ -34,7 +42,8 @@
 
 .PARAMETER Force
     Replace an existing archive of the same name instead of adding a numeric
-    suffix.
+    suffix. The old archive is replaced only after the new one has been
+    created and verified.
 
 .EXAMPLE
     .\archive_directory.ps1 C:\projects\foo
@@ -49,10 +58,11 @@
 
 .NOTES
     Requirements: Windows, PowerShell 5.1+, 7-Zip (https://www.7-zip.org)
-    on PATH (7z / 7za) or under %ProgramFiles%\7-Zip.
+    under %ProgramFiles%\7-Zip (preferred) or on PATH (7z / 7za).
 
     Compression is CPU- and RAM-heavy at these settings (see -DictionarySize).
     ACLs, alternate streams and creation/access times are not preserved.
+    Needs free space for the temporary archive next to the target.
 #>
 
 #Requires -Version 5.1
@@ -91,14 +101,6 @@ function Get-DownloadsFolder {
 }
 
 function Resolve-SevenZip {
-    foreach ($name in '7z', '7za') {
-        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($cmd) {
-            return $cmd.Source
-        }
-    }
-
     $roots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
         Where-Object { $_ }
     foreach ($root in $roots) {
@@ -108,12 +110,20 @@ function Resolve-SevenZip {
         }
     }
 
+    foreach ($name in '7z', '7za') {
+        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($cmd) {
+            return $cmd.Source
+        }
+    }
+
     return $null
 }
 
 $sevenZip = Resolve-SevenZip
 if (-not $sevenZip) {
-    Write-Error "7-Zip not found. Install it from https://www.7-zip.org and make sure 7z(.exe) is on PATH."
+    Write-Error "7-Zip not found. Install it from https://www.7-zip.org and install it under %ProgramFiles%\7-Zip or put 7z(.exe) on PATH."
     exit 1
 }
 
@@ -130,7 +140,15 @@ if (-not (Test-Path -LiteralPath $sourcePath -PathType Container)) {
     exit 1
 }
 
-if (-not (Get-ChildItem -LiteralPath $sourcePath -Force -ErrorAction SilentlyContinue)) {
+try {
+    $sourceEntries = @(Get-ChildItem -LiteralPath $sourcePath -Force -ErrorAction Stop)
+}
+catch {
+    Write-Error "Cannot read directory '$sourcePath': $($_.Exception.Message)"
+    exit 1
+}
+
+if ($sourceEntries.Count -eq 0) {
     Write-Error "Directory is empty, nothing to archive: $sourcePath"
     exit 1
 }
@@ -161,10 +179,7 @@ $dateStamp = Get-Date -Format 'yyyy-MM-dd'
 $archivePath = Join-Path $DestinationDirectory "$dateStamp.7z"
 
 if (Test-Path -LiteralPath $archivePath) {
-    if ($Force) {
-        Remove-Item -LiteralPath $archivePath -Force
-    }
-    else {
+    if (-not $Force) {
         $suffix = 2
         do {
             $archivePath = Join-Path $DestinationDirectory ('{0}_{1}.7z' -f $dateStamp, $suffix)
@@ -173,6 +188,9 @@ if (Test-Path -LiteralPath $archivePath) {
         Write-Warning "An archive for $dateStamp already exists; using $(Split-Path -Leaf $archivePath)."
     }
 }
+
+# Same folder as the target so the final Move-Item is a rename, not a copy.
+$tempArchivePath = Join-Path $DestinationDirectory ('{0}.{1}.tmp' -f (Split-Path -Leaf $archivePath), [guid]::NewGuid().ToString('N').Substring(0, 8))
 
 # -p with no value makes 7-Zip read the password from stdin.
 $sevenZipArgs = @(
@@ -185,19 +203,19 @@ $sevenZipArgs = @(
     '-ms=on'
     '-mqs=on'
     '-ssw'
+    '-snl'
     '-bsp1'
     '-mhe=on'
     '-sccUTF-8'
     '-p'
     '--'
-    $archivePath
+    $tempArchivePath
     $sourceSpec
 )
 
 Write-Output "Source:  $sourcePath (contents)"
 Write-Output "Archive: $archivePath"
 Write-Output "7-Zip:   $sevenZip"
-Write-Output "Compressing at -mx=9 (this can take a while)..."
 
 if (-not $PSCmdlet.ShouldProcess($archivePath, "Create 7-Zip archive of $sourcePath (contents)")) {
     return
@@ -229,20 +247,33 @@ if (-not (Test-Path -LiteralPath $DestinationDirectory)) {
 
 # UTF-8 without a BOM, so non-ASCII passwords reach 7-Zip intact.
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$password | & $sevenZip @sevenZipArgs
-$exitCode = $LASTEXITCODE
 
-if ($exitCode -eq 1) {
-    Write-Warning "7-Zip finished with warnings (exit 1); some files may have been skipped."
-}
-elseif ($exitCode -ne 0) {
-    Write-Error "7-Zip failed (exit code $exitCode)."
-    exit $exitCode
-}
+try {
+    Write-Output 'Compressing at -mx=9 (this can take a while)...'
+    $password | & $sevenZip @sevenZipArgs
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 1) {
+        Write-Error '7-Zip finished with warnings (exit 1): some files were skipped (locked or unreadable?). No archive was kept.'
+    }
+    if ($exitCode -ne 0) {
+        Write-Error "7-Zip failed (exit code $exitCode)."
+    }
+    if (-not (Test-Path -LiteralPath $tempArchivePath)) {
+        Write-Error "7-Zip reported success but no archive was produced at $tempArchivePath."
+    }
 
-if (-not (Test-Path -LiteralPath $archivePath)) {
-    Write-Error "7-Zip reported success but no archive was produced at $archivePath."
-    exit 1
+    Write-Output 'Verifying the archive...'
+    $password | & $sevenZip t -- $tempArchivePath
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Archive verification failed (7-Zip exit code $LASTEXITCODE). The existing archive, if any, was not touched."
+    }
+
+    Move-Item -LiteralPath $tempArchivePath -Destination $archivePath -Force:$Force
+}
+finally {
+    if (Test-Path -LiteralPath $tempArchivePath) {
+        Remove-Item -LiteralPath $tempArchivePath -Force
+    }
 }
 
 $sizeMiB = (Get-Item -LiteralPath $archivePath).Length / 1MB
