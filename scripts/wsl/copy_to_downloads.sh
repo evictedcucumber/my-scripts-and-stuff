@@ -3,8 +3,7 @@
 # Copies a WSL file or directory into the Windows user's Downloads folder. The
 # copy keeps the item's name.
 #
-# Requirements: WSL (wslpath), coreutils. powershell.exe / cmd.exe are used for
-# Downloads-folder autodetection when present.
+# Requirements: WSL (wslpath), coreutils; powershell.exe / cmd.exe optional (see --help)
 #
 set -euo pipefail
 
@@ -49,7 +48,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -d | --dest)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument." >&2; usage >&2; exit 1; }
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument." >&2; usage >&2; exit 2; }
       DEST_OVERRIDE="$2"
       shift 2
       ;;
@@ -76,7 +75,7 @@ while [[ $# -gt 0 ]]; do
     -*)
       echo "Error: unknown option: $1" >&2
       usage >&2
-      exit 1
+      exit 2
       ;;
     *)
       break
@@ -84,7 +83,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "${1:-}" ]]; then
+if [[ $# -gt 0 ]]; then
   SRC="$1"
   shift
 fi
@@ -92,13 +91,13 @@ fi
 if [[ $# -gt 0 ]]; then
   echo "Error: too many arguments (expected a single source path)." >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
 if [[ -z "$SRC" ]]; then
   echo "Error: no source path given." >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
 if ! command -v wslpath >/dev/null 2>&1; then
@@ -112,10 +111,15 @@ if [[ ! -e "$SRC" ]]; then
 fi
 
 # Absolute path without resolving a final-component symlink, so the copy keeps
-# the name the user pointed at.
-SRC_PARENT="$(cd -- "$(dirname -- "$SRC")" && pwd -P)"
-SRC_ABS="${SRC_PARENT%/}/$(basename -- "$SRC")"
-ITEM_NAME="$(basename -- "$SRC_ABS")"
+# the name the user pointed at. "." and ".." have no name of their own.
+ITEM_NAME="$(basename -- "$SRC")"
+if [[ "$ITEM_NAME" == . || "$ITEM_NAME" == .. ]]; then
+  SRC_ABS="$(realpath -- "$SRC")"
+  ITEM_NAME="$(basename -- "$SRC_ABS")"
+else
+  SRC_PARENT="$(cd -- "$(dirname -- "$SRC")" && pwd -P)"
+  SRC_ABS="${SRC_PARENT%/}/$ITEM_NAME"
+fi
 
 if [[ "$SRC_ABS" == "/" || -z "$ITEM_NAME" || "$ITEM_NAME" == "/" ]]; then
   echo "Error: refusing to copy '$SRC' (cannot derive a target name)." >&2
