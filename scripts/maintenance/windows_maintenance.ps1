@@ -66,11 +66,7 @@
         machine-wide packages. If some packages fail, the pass is WARN with the
         number of failures. Upgrading Microsoft.WSL runs "wsl --shutdown".
         To skip packages, copy winget_ignore.sample.txt to winget_ignore.txt
-        next to this script and list one winget package Id per line (the Id
-        column of "winget list": letters, digits, ".", "_", "+" and "-", not
-        starting with "-").
-        Blank lines, whole-line "#" comments and trailing " # comment" text
-        are ignored; any other line is skipped with a warning. Listed
+        next to this script and list one winget package Id per line. Listed
         packages are pinned for the run and unpinned afterwards; existing
         pins are kept. The pins this script adds are recorded, so pins left
         behind by a run that was killed are removed at the next start (a pin
@@ -191,17 +187,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# How this runs: the orchestrator launches a fresh console per step that re-invokes
-# this script with -RunStep <name> and reads its result JSON from -RunDir. A step streams
-# progress with Write-Output and reports via $script:StepDetail; $script:StepStatus =
-# 'WARN' | 'SKIP' | 'FAIL' down-grades it from OK (throwing also means FAIL);
-# $script:RebootRequired flags a pending reboot. Adding a step: add it to the -RunStep
-# ValidateSet, $script:StepTitles, $script:StepTimeoutMinutes, the switch in
-# Invoke-MaintenanceStep and $plannedStages.
+# A step streams progress with Write-Output and reports via $script:StepDetail;
+# $script:StepStatus = 'WARN' | 'SKIP' | 'FAIL' down-grades it from OK (throwing also
+# means FAIL); $script:RebootRequired flags a pending reboot. Adding a step: add it to
+# the -RunStep ValidateSet, $script:StepTitles, $script:StepTimeoutMinutes, the switch
+# in Invoke-MaintenanceStep and $plannedStages.
 
 $script:Results = [System.Collections.Generic.List[psobject]]::new()
 $script:RebootRequired = $false
-$script:IsAdmin = $false
 $script:StepDetail = ''
 $script:StepStatus = 'OK'
 $script:StepCount = 0
@@ -237,6 +230,7 @@ $script:HostExe = (Get-Process -Id $PID).Path
 if ([string]::IsNullOrEmpty($script:HostExe)) {
     $script:HostExe = 'powershell.exe'
 }
+$script:WingetIdPattern = '^\w[\w.+-]*$'
 
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -532,7 +526,7 @@ function Open-StepWindow {
         '-ExecutionPolicy'
         'Bypass'
         '-File'
-        (Format-ProcessArgument $script:SelfPath)
+        (Format-ProcessArgument $PSCommandPath)
         '-RunStep'
         $Step
         '-RunDir'
@@ -725,9 +719,6 @@ function Invoke-MaintenanceStep {
     Write-Output "  $title   -   $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
     Write-Output ('=' * 72)
 
-    $script:StepDetail = ''
-    $script:StepStatus = 'OK'
-    $script:RebootRequired = $false
     $status = 'OK'
     $detail = ''
     try {
@@ -867,12 +858,12 @@ function Format-ByteSize {
 
 function Format-WrappedLine {
     param(
-        [Parameter(Mandatory)] [string] $Text,
-        [int] $Width = 76,
-        [string] $FirstIndent = '  - ',
-        [string] $NextIndent = '    '
+        [Parameter(Mandatory)] [string] $Text
     )
 
+    $Width = 76
+    $FirstIndent = '  - '
+    $NextIndent = '    '
     $lines = [System.Collections.Generic.List[string]]::new()
     $current = $FirstIndent
     $lineIsEmpty = $true
@@ -896,13 +887,15 @@ function Format-WrappedLine {
     return $lines.ToArray()
 }
 
+function Get-FixedVolume {
+    Get-Volume -ErrorAction Stop |
+        Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }
+}
+
 function Get-FixedVolumeSpace {
     $space = @{}
     try {
-        $volumes = @(
-            Get-Volume -ErrorAction Stop |
-                Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }
-        )
+        $volumes = @(Get-FixedVolume)
         foreach ($volume in $volumes) {
             $space[[string]$volume.DriveLetter] = [pscustomobject]@{
                 Free = [int64]$volume.SizeRemaining
@@ -1026,6 +1019,21 @@ function Test-FileLocked {
     }
 }
 
+function Get-WslCompactionBlocker {
+    # Why this machine cannot compact WSL disks; nothing when it can.
+    if (-not (Get-Command -Name wsl.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        return 'WSL is not installed'
+    }
+    if (-not (Get-Command -Name Optimize-VHD -ErrorAction SilentlyContinue) -or
+        -not (Get-Command -Name Get-VHD -ErrorAction SilentlyContinue)) {
+        return 'Optimize-VHD not available - enable the Microsoft-Hyper-V-Management-PowerShell feature'
+    }
+    $vmms = Get-Service -Name 'vmms' -ErrorAction SilentlyContinue
+    if (-not $vmms -or $vmms.Status -ne 'Running') {
+        return 'Hyper-V Virtual Machine Management service (vmms) is not running'
+    }
+}
+
 function Get-MaintenancePlan {
     # What this run is about to do, grouped by how much it can hurt.
     $destructive = [System.Collections.Generic.List[string]]::new()
@@ -1034,18 +1042,20 @@ function Get-MaintenancePlan {
 
     $disruptive.Add('winget upgrade --all: upgrades every installed app. An app that is running may be closed or restarted by its installer, and a failed upgrade can leave an app broken until reinstalled.')
 
-    # wsl --shutdown comes from two places: the compaction step (needs the
-    # Hyper-V module, otherwise it skips itself before shutting anything down)
-    # and winget upgrading Microsoft.WSL.
+    # wsl --shutdown comes from two places: the compaction step (unless it skips
+    # itself) and winget upgrading Microsoft.WSL.
     $wslPresent = [bool](Get-Command -Name wsl.exe -CommandType Application -ErrorAction SilentlyContinue)
-    $canCompact = [bool](Get-Command -Name Optimize-VHD -ErrorAction SilentlyContinue)
+    $distros = @(if ($wslPresent) { Get-WslInventory })
+    $compactionBlocker = Get-WslCompactionBlocker
+    if (-not $compactionBlocker -and @($distros | Where-Object { $_.Version -ne 1 }).Count -eq 0) {
+        $compactionBlocker = 'no WSL 2 distributions with a disk image'
+    }
     $shutdownSources = [System.Collections.Generic.List[string]]::new()
-    if ($canCompact) {
+    if (-not $compactionBlocker) {
         $shutdownSources.Add('the WSL disk compaction step')
     }
     $shutdownSources.Add('winget if it upgrades Microsoft.WSL')
     if ($wslPresent) {
-        $distros = @(Get-WslInventory)
         $distroText = if ($distros.Count -gt 0) {
             'Registered distros: ' + (($distros | ForEach-Object { $_.Name }) -join ', ') + '.'
         }
@@ -1061,11 +1071,11 @@ function Get-MaintenancePlan {
         }
         $disruptive.Add("wsl --shutdown (run by $($shutdownSources -join ' and ')): every running WSL distro is terminated immediately - unsaved work, running processes, containers, and remote sessions (VS Code, SSH) inside WSL are lost, including the terminal this script may have been started from if that is a WSL shell. $distroText $runningText$dockerText")
     }
-    if ($canCompact -and $wslPresent) {
-        $disruptive.Add('WSL disk compaction: each distro disk (.vhdx) is trimmed and then compacted with Optimize-VHD while WSL is stopped, and WSL is left stopped afterwards. A power loss or crash mid-compaction can corrupt a distro disk - back up anything irreplaceable first (wsl --export).')
+    if (-not $compactionBlocker) {
+        $disruptive.Add('WSL disk compaction: each distro disk (.vhdx) that passes the health and free space checks is trimmed and then compacted with Optimize-VHD while WSL is stopped, and WSL is left stopped afterwards. A power loss or crash mid-compaction can corrupt a distro disk - back up anything irreplaceable first (wsl --export).')
     }
     elseif ($wslPresent) {
-        $other.Add('WSL disk compaction will be skipped: the Hyper-V PowerShell module (Optimize-VHD) is not installed.')
+        $other.Add("WSL disk compaction will be skipped: $compactionBlocker.")
     }
     $destructive.Add('Disk Cleanup on every fixed drive: empties the Recycle Bin and deletes temp files, thumbnails, Delivery Optimization and Windows Update leftovers. Not touched: the Downloads folder, previous Windows installation(s), device driver packages, Windows ESD files, crash dumps, Windows error reports and language packs.')
     $destructive.Add('DISM component store cleanup: removes superseded Windows component versions to free WinSxS space; they cannot be restored afterwards. Skipped if the system file repair step fails.')
@@ -1162,8 +1172,8 @@ function Invoke-Preflight {
 }
 
 function Invoke-RestorePoint {
-    # Best-effort safety net via the SystemRestore WMI class (works in pwsh, unlike
-    # Checkpoint-Computer). Windows silently declines in some cases, so look for the point afterwards.
+    # Checkpoint-Computer is unavailable in PowerShell 7, so this uses the SystemRestore WMI class.
+    # Windows silently declines in some cases, so look for the point afterwards.
     $description = 'windows_maintenance {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm')
     try {
         $created = Invoke-CimMethod -Namespace 'root/default' -ClassName 'SystemRestore' -MethodName 'CreateRestorePoint' `
@@ -1302,6 +1312,24 @@ function Resolve-UpdateOutcome {
     }
 }
 
+function Write-AppliedUpdate {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Applied,
+        [Parameter(Mandatory)] [string] $Noun
+    )
+
+    if ($Applied.Count -gt 0) {
+        $Applied |
+            Select-Object -Property Status, Result, KB, Size, Title |
+            Format-Table -AutoSize |
+            Out-String |
+            Write-Output
+    }
+    else {
+        Write-Output "No applicable $Noun."
+    }
+}
+
 function Invoke-WindowsUpdate {
     # Installs software updates, plus Office and other Microsoft products when
     # the Microsoft Update service is usable. Drivers are left to the driver-update step.
@@ -1322,16 +1350,7 @@ function Invoke-WindowsUpdate {
     }
     $applied = @(Get-WindowsUpdate @updateArgs)
 
-    if ($applied.Count -gt 0) {
-        $applied |
-            Select-Object -Property Status, Result, KB, Size, Title |
-            Format-Table -AutoSize |
-            Out-String |
-            Write-Output
-    }
-    else {
-        Write-Output 'No applicable updates.'
-    }
+    Write-AppliedUpdate -Applied $applied -Noun 'updates'
     Resolve-UpdateOutcome -Applied $applied -Noun 'update'
 }
 
@@ -1343,16 +1362,7 @@ function Invoke-DriverUpdate {
             -Confirm:$false -Verbose -ErrorAction Stop
     )
 
-    if ($applied.Count -gt 0) {
-        $applied |
-            Select-Object -Property Status, Result, KB, Size, Title |
-            Format-Table -AutoSize |
-            Out-String |
-            Write-Output
-    }
-    else {
-        Write-Output 'No applicable driver updates.'
-    }
+    Write-AppliedUpdate -Applied $applied -Noun 'driver updates'
     Resolve-UpdateOutcome -Applied $applied -Noun 'driver update'
 }
 
@@ -1489,13 +1499,26 @@ function Get-WingetPinRecord {
     if (-not (Test-Path -LiteralPath $Path)) {
         return @()
     }
-    return @(Get-Content -LiteralPath $Path -Encoding ASCII | Where-Object { $_ -match '^\w[\w.+-]*$' })
+    return @(Get-Content -LiteralPath $Path -Encoding ASCII | Where-Object { $_ -match $script:WingetIdPattern })
+}
+
+function Save-WingetPinRecord {
+    # Records the pins still outstanding; no pins left means no record file.
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $Id
+    )
+
+    if ($Id.Count -gt 0) {
+        Set-Content -LiteralPath $Path -Value $Id -Encoding ASCII
+    }
+    elseif (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $Path -Force
+    }
 }
 
 function Get-WingetIgnoreList {
-    # One winget package Id per line of winget_ignore.txt next to this script. Blank lines,
-    # whole-line "#" comments and trailing " # comment" text are ignored; a line that is
-    # not a valid Id is warned about and skipped.
+    # The file format is described in winget_ignore.sample.txt.
     param(
         [Parameter(Mandatory)] [string] $Path
     )
@@ -1512,7 +1535,7 @@ function Get-WingetIgnoreList {
         if ($text -eq '' -or $text.StartsWith('#')) {
             continue
         }
-        if ($text -notmatch '^\w[\w.+-]*$') {
+        if ($text -notmatch $script:WingetIdPattern) {
             Write-Warning "${Path} line ${lineNumber} ignored: '$text' is not a valid winget package Id."
             continue
         }
@@ -1572,12 +1595,7 @@ function Invoke-WingetUpgrade {
             $leftoverPins.Add($id)
         }
     }
-    if ($leftoverPins.Count -gt 0) {
-        Set-Content -LiteralPath $pinRecord -Value $leftoverPins -Encoding ASCII
-    }
-    elseif (Test-Path -LiteralPath $pinRecord) {
-        Remove-Item -LiteralPath $pinRecord -Force
-    }
+    Save-WingetPinRecord -Path $pinRecord -Id $leftoverPins
 
     # Ignored packages are pinned for the run; pins that already existed stay. If one
     # cannot be pinned, upgrade --all is skipped so it is never upgraded.
@@ -1616,12 +1634,7 @@ function Invoke-WingetUpgrade {
                 $stillPinned.Add($id)
             }
         }
-        if ($stillPinned.Count -gt 0) {
-            Set-Content -LiteralPath $pinRecord -Value $stillPinned -Encoding ASCII
-        }
-        elseif (Test-Path -LiteralPath $pinRecord) {
-            Remove-Item -LiteralPath $pinRecord -Force
-        }
+        Save-WingetPinRecord -Path $pinRecord -Id $stillPinned
     }
 
     if ($unpinned.Count -gt 0) {
@@ -1880,11 +1893,9 @@ function Invoke-DiskCleanup {
             }
             Write-Output "Configured $($handlers.Count) cleanup handler(s) for /sagerun:$SagerunProfile; left disabled: $($kept -join ', ')."
 
-            # /sagerun can hand work to child processes and return early, so wait for
-            # the process we start and then for any lingering cleanmgr / dismhost.
-            # standards-exception: PS-21 cleanmgr's exit code says nothing about the
-            # result (it hands work to child processes); completion is detected by
-            # waiting on those processes instead.
+            # /sagerun can hand work to child processes and return early, and its exit code
+            # says nothing about the result, so wait for the process we start, then for any
+            # lingering cleanmgr / dismhost.
             $cleanmgrProcess = Start-Process -FilePath $cleanmgr -ArgumentList "/sagerun:$SagerunProfile" -PassThru
             if (-not $cleanmgrProcess.WaitForExit(3600000)) {
                 Write-Warning 'cleanmgr did not finish within 60 minutes; stopping it.'
@@ -1953,8 +1964,8 @@ function Invoke-WslTrim {
     )
 
     Write-Output "  fstrim in $Distro ..."
-    # standards-exception: PS-21 needs a bounded wait (WaitForExit, then Kill)
-    # so a wedged distro cannot hang the step; best effort, so no exit code.
+    # Start-Process rather than a direct call, for the bounded wait. Best effort, so the
+    # exit code is not checked.
     $process = Start-Process -FilePath $Wsl -NoNewWindow -PassThru `
         -ArgumentList @('-d', (Format-ProcessArgument $Distro), '-u', 'root', '--exec', 'fstrim', '-av')
     if (-not $process.WaitForExit(120000)) {
@@ -1972,28 +1983,14 @@ function Invoke-WslCompaction {
     # Compacts each WSL 2 distro's .vhdx with Optimize-VHD (Hyper-V module + vmms service).
     # Every guard runs before "wsl --shutdown", so a machine that cannot compact never has WSL
     # shut down for nothing.
-    $wsl = Get-Command -Name wsl.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    $skipReason = $null
-    if (-not $wsl) {
-        $skipReason = 'WSL is not installed'
-    }
-    elseif (-not (Get-Command -Name Optimize-VHD -ErrorAction SilentlyContinue) -or
-        -not (Get-Command -Name Get-VHD -ErrorAction SilentlyContinue)) {
-        $skipReason = 'Optimize-VHD not available - enable the Microsoft-Hyper-V-Management-PowerShell feature; WSL was left running'
-    }
-    else {
-        $vmms = Get-Service -Name 'vmms' -ErrorAction SilentlyContinue
-        if (-not $vmms -or $vmms.Status -ne 'Running') {
-            $skipReason = 'Hyper-V Virtual Machine Management service (vmms) is not running; WSL was left running'
-        }
-    }
+    $skipReason = Get-WslCompactionBlocker
     if ($skipReason) {
         $script:StepStatus = 'SKIP'
         $script:StepDetail = $skipReason
         Write-Warning $skipReason
         return
     }
+    $wsl = Get-Command -Name wsl.exe -CommandType Application | Select-Object -First 1
 
     $targets = [System.Collections.Generic.List[psobject]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
@@ -2229,8 +2226,7 @@ function Invoke-HealthCheck {
     Write-Output ''
     Write-Output '--- Volumes ---'
     $volumes = @(
-        Get-Volume -ErrorAction Stop |
-            Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
+        Get-FixedVolume |
             Sort-Object -Property DriveLetter
     )
     foreach ($volume in $volumes) {
@@ -2359,12 +2355,8 @@ function Invoke-VolumeOptimization {
 
     # One disk lookup per volume: the kind picks the lane, the health gates the run.
     $targets = @(
-        Get-Volume |
-            Where-Object {
-                $_.DriveLetter -and
-                $_.DriveType -eq 'Fixed' -and
-                @('NTFS', 'ReFS') -contains $_.FileSystemType
-            } |
+        Get-FixedVolume |
+            Where-Object { @('NTFS', 'ReFS') -contains $_.FileSystemType } |
             Sort-Object -Property DriveLetter |
             ForEach-Object {
                 $info = Get-VolumeDiskInfo -DriveLetter ([string]$_.DriveLetter)
@@ -2447,7 +2439,7 @@ function Invoke-DefenderMaintenance {
         return
     }
     $mode = [string](Get-PropertyValue -InputObject $status -Name 'AMRunningMode')
-    if (-not $status.AMServiceEnabled -or $mode -match 'Passive|Not running') {
+    if ((Get-PropertyValue -InputObject $status -Name 'AMServiceEnabled') -eq $false -or $mode -match 'Passive|Not running') {
         # A third-party antivirus owns protection; scanning with Defender here
         # would be noise (and is often blocked).
         $script:StepStatus = 'SKIP'
@@ -2635,7 +2627,6 @@ function Grant-SummaryRead {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-$script:SelfPath = $PSCommandPath
 # cleanmgr /sagerun profile number (StateFlags<N>).
 $script:SagerunProfile = 100
 # Per-run logs. Not under %TEMP%: a later run's Disk Cleanup would empty them. Under
