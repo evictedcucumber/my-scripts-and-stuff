@@ -15,108 +15,74 @@
     needed.
 
     Idempotent: re-run it now and then to put back anything missing. Each run
-    only changes what differs from the configuration. Steps 3, 12, 14, 15 and
-    24 run every time but leave the same end state. Supports -WhatIf.
+    only changes what differs from the configuration, except that the O&O
+    import, Razer, hibernation, Store and temporary-files steps repeat their
+    work every time, and the Adobe block list is downloaded every time.
+    Supports -WhatIf.
 
     Irreversible actions ask for confirmation: the UEFI-locked RunAsPPL
     setting, the deny-Everyone ACLs (Razer folder, Store database), the
     folder-view reset and the temporary-files cleanup. Pass -Confirm:$false
     for an unattended run.
 
-    Steps:
-       1. Windows optional features - enables each feature in $WindowsFeatures
-          (and any parent feature it needs) and disables each one in
-          $DisabledWindowsFeatures. Features in neither list are left as they
-          are. A feature this Windows edition doesn't offer (Hyper-V and
-          Sandbox need Pro or above) fails that feature, not the whole step.
-       2. winget packages - installs each id in $WingetPackages by exact id
-          from the winget source (--no-upgrade). A package that is already
-          installed is never upgraded; that is windows_maintenance.ps1's job.
-       3. O&O ShutUp10++ settings - Import: downloads the latest OOSU10.exe
-          from $ShutUp10Url into an Administrators/SYSTEM-only folder under
-          %ProgramData%, runs it only if O&O Software GmbH's signature is valid
-          and the build is at least $ShutUp10MinimumVersion, imports
-          $ShutUp10ConfigPath with /quiet and no restore point (/nosrp), then
-          deletes it. It runs before the registry and service steps so this
-          script's own settings win where both touch the same setting. To
-          refresh the config, re-export from O&O ShutUp10++ (File menu) into
-          configs\ooshutup10\ooshutup10.cfg.
-       4. Registry settings - writes each entry in $RegistrySettings, creating
-          the key if needed (a value with the wrong data or type is
-          overwritten), then deletes each value in $RemovedRegistryValues.
-          HKCU entries apply to the account running the script. Notable
-          effects:
+    Steps, with what to know before running them:
+       1. Windows optional features - enables $WindowsFeatures and disables
+          $DisabledWindowsFeatures. One this Windows edition doesn't offer
+          (Hyper-V and Sandbox need Pro or above) fails on its own, not the
+          whole step.
+       2. winget packages - installs what is missing; never upgrades (that is
+          windows_maintenance.ps1's job).
+       3. O&O ShutUp10++ settings - downloads the latest OOSU10.exe, checks its
+          signature and version, imports configs\ooshutup10\ooshutup10.cfg
+          without a restore point, then deletes the program. Where a setting is
+          also in this script, this script's value wins.
+       4. Registry settings - HKCU entries apply to the account running the
+          script. Several need a restart. Notable effects:
           - RunAsPPL (LSA protection) is UEFI-locked once active; undoing it
-            needs Microsoft's LSA Protected Process Opt-out tool. It and
-            several others need a restart.
-          - Windows Script Host (wscript/cscript) is disabled, which breaks
-            register_yubikey_attach_task.ps1's VBScript wrapper.
+            needs Microsoft's LSA Protected Process Opt-out tool.
+          - Windows Script Host (wscript/cscript) is disabled.
           - Windows Update is pinned to the installed feature version (quality
             updates and drivers still install until that version ends
-            service). On a build with neither DisplayVersion nor ReleaseId the
-            pin is skipped with a warning.
-       5. Service startup types - sets each service in $ServiceStartupTypes
-          (sshd and LanmanServer are disabled). Running services are not
-          stopped or started; the new type applies from the next boot. A
-          service that doesn't exist is warned about and skipped.
-       6. Remove app packages - removes each package in $RemovedAppxPackages
-          for all users, closing its running processes first. System packages
-          Windows marks as non-removable are reported and skipped.
-       7. Windows AI CoreAI package - Remove: marks the current user's
-          MicrosoftWindows.Client.CoreAI package end-of-life and removes it.
-       8. Windows Update tasks - Enable: enables the disabled scheduled tasks
-          in $WindowsUpdateTaskPaths. A task Windows won't let an
-          administrator change is warned about, not failed.
-       9. IPv6 on network adapters - Disable: unbinds IPv6 from every
-          adapter. Hyper-V recreates its vEthernet adapters with IPv6
-          bound, so a re-run unbinds them again.
-      10. Teredo - Disable.
-      11. Adobe URL block list - Enable: downloads the list pinned in
-          $AdobeBlockListUrl, checks its SHA-256, and writes its
-          "0.0.0.0 <domain>" lines into one marked block in the hosts file,
-          replacing the block from the previous run. The hosts file is
-          replaced atomically and the previous one kept as hosts.bak.
-      12. Razer software auto-install - Disable: empties
-          %SystemRoot%\Installer\Razer and denies Everyone write access to it.
-      13. Right-click menu previous layout - Enable.
-      14. Hibernation - Disable: powercfg /hibernate off (deletes hiberfil.sys).
-      15. Store recommended search results - Disable: denies Everyone access
-          to the Store's store.db. Warned about, not failed, when the Store
-          hasn't created that file yet.
-      16. Explorer folder type discovery - Disable: deletes the saved folder
-          views (Bags, BagMRU) and sets one generic view for every folder.
-          Destructive the first time: every folder's saved view is reset.
-      17. Defender attack surface reduction rules - Set: adds each rule in
-          $AsrRules (block or audit) with Add-MpPreference, which merges into
-          the existing list, then reads them back (Tamper Protection can stop
-          a change silently).
-      18. Defender network and cloud protection - Set: network protection on,
-          cloud block level High, cloud extended timeout 50 s; a stricter
+            service).
+       5. Service startup types - sshd and LanmanServer, among others, are
+          disabled. Running services aren't stopped; the new type applies from
+          the next boot.
+       6. Remove app packages - for all users, closing their running processes.
+       7. Windows AI CoreAI package - removed for the current user.
+       8. Windows Update tasks - enables the disabled ones.
+       9. IPv6 on network adapters - unbound from every adapter. Hyper-V
+          recreates its vEthernet adapters with IPv6 bound; re-run to unbind.
+      10. Teredo - disabled.
+      11. Adobe URL block list - written to one marked block in the hosts file;
+          the previous file is kept as hosts.bak.
+      12. Razer software auto-install - empties %SystemRoot%\Installer\Razer and
+          denies Everyone write access to it.
+      13. Right-click menu previous layout - enabled.
+      14. Hibernation - disabled (deletes hiberfil.sys).
+      15. Store recommended search results - denies Everyone access to the
+          Store's store.db.
+      16. Explorer folder type discovery - disabled. The first run resets every
+          folder's saved view.
+      17. Defender attack surface reduction rules - added to the existing list.
+          Tamper Protection can stop a change; the step then fails.
+      18. Defender network and cloud protection - a stricter existing value is
+          kept.
+      19. Password policy - minimum length 14, lockout threshold 10; a stricter
           existing value is kept.
-      19. Password policy - Set: minimum length 14, lockout threshold 10; a
-          stricter existing value is kept. The current values are read with
-          secedit (any Windows language); if that fails the step warns and
-          changes nothing.
-      20. Audit policy - Set: turns on the auditing in $AuditSubcategories
-          where it is missing; existing auditing is never reduced.
-      21. SMB client hardening - Set: requires signing and encryption and
-          blocks NTLM on the SMB client.
-      22. Firewall hardening - Set: logs blocked traffic (16 MB) on every
-          profile, blocks all inbound on the Public profile, and sets the
-          connections matching $PrivateNetworkInterfaces (wildcards allowed;
-          the Hyper-V Default Switch and WSL adapters are listed) to Private,
-          so the Public inbound block doesn't cut off their traffic.
-      23. DNS over HTTPS (Cloudflare) - Set: registers the $DohServers
-          (1.1.1.1, 1.0.0.1), sets them as the IPv4 DNS servers of every
-          physical adapter not matching $DnsExcludedInterfaces, and turns DoH
-          on per adapter, with no fallback to plain UDP. To revert an adapter:
+      20. Audit policy - adds auditing; never reduces it.
+      21. SMB client hardening - requires signing and encryption and blocks
+          NTLM, so servers that lack them become unreachable.
+      22. Firewall hardening - blocks all inbound on the Public profile and
+          logs blocked traffic. Connections matching $PrivateNetworkInterfaces
+          (Hyper-V Default Switch, WSL) are set to Private so they keep working.
+      23. DNS over HTTPS (Cloudflare) - replaces the IPv4 DNS servers of every
+          physical adapter not matching $DnsExcludedInterfaces and turns DoH on,
+          with no fallback to plain DNS. To revert an adapter:
           Set-DnsClientServerAddress -InterfaceAlias <name> -ResetServerAddresses
           (and list it in $DnsExcludedInterfaces so a re-run leaves it alone).
-      24. Temporary files - Remove: deletes files and folders last written
-          more than 24 hours ago in %TEMP% and %SystemRoot%\Temp on every run
-          (folders with rd, which does not follow links), skipping files in
-          use and any link. A folder that is a drive root or
-          a link is refused.
+      24. Temporary files - deletes files and folders last written more than 24
+          hours ago in %TEMP% and %SystemRoot%\Temp, except links and files in
+          use.
 
     Hardening applied:
        - LmCompatibilityLevel=5: NTLMv2 only.
@@ -244,9 +210,9 @@ if ([int](Get-ItemPropertyValue -LiteralPath $CurrentVersionKey -Name 'CurrentBu
 # Type is a Microsoft.Win32.RegistryValueKind name (String, DWord, QWord, ...).
 # HKCU is the hive of the account running the script.
 # Optional fields: Restart = $true (needs a Windows restart to take effect),
-# Irreversible = $true (asks for confirmation first), ListEntry = $true (Name is
-# the preferred slot in a numbered list; an existing slot with the same Value is
-# reused, else the next free number is used).
+# Irreversible = $true (asks for confirmation first), ListEntry = $true (a numbered
+# list: Name is ignored; the slot already holding Value is reused, else the next
+# free number is used).
 $RegistrySettings = @(
     # --- Essential Tweaks ---
 
@@ -744,9 +710,9 @@ function Install-WingetPackage {
     & $WingetPath @wingetArgs
     $exitCode = $LASTEXITCODE
 
-    # 0x8A150061: already installed. 0x8A15002B: no applicable upgrade.
-    $alreadyInstalled = -1978335135
-    $noUpgrade = -1978335189
+    # Already installed, and no applicable upgrade.
+    $alreadyInstalled = 0x8A150061
+    $noUpgrade = 0x8A15002B
     if ($exitCode -notin 0, $alreadyInstalled, $noUpgrade) {
         throw "winget install $Id failed (exit code $exitCode)"
     }
@@ -1214,13 +1180,13 @@ function Disable-FolderTypeDiscovery {
 }
 
 function Get-AsrRuleAction {
-    # Returns the Defender ASR rule actions as a hashtable keyed by lower-case rule id.
+    # Returns the Defender ASR rule actions as a case-insensitive hashtable keyed by rule id.
     $preference = Get-MpPreference
     $ids = @($preference.AttackSurfaceReductionRules_Ids | Where-Object { $_ })
     $actions = @($preference.AttackSurfaceReductionRules_Actions)
     $current = @{}
     for ($i = 0; $i -lt $ids.Count; $i++) {
-        $current[([string]$ids[$i]).ToLowerInvariant()] = [int]$actions[$i]
+        $current[[string]$ids[$i]] = [int]$actions[$i]
     }
     $current
 }
@@ -1236,7 +1202,7 @@ function Set-AsrRule {
     $failed = [System.Collections.Generic.List[string]]::new()
     foreach ($id in $AsrRules.Keys) {
         $action = [int]$AsrRules[$id]
-        if ($current[$id.ToLowerInvariant()] -eq $action) {
+        if ($current[$id] -eq $action) {
             Write-Output "Already set: ASR rule $id = $action"
             continue
         }
@@ -1257,7 +1223,7 @@ function Set-AsrRule {
     # Tamper Protection can make the change silently not apply.
     if ($changed.Count -gt 0) {
         $current = Get-AsrRuleAction
-        foreach ($id in $changed | Where-Object { $current[$_.ToLowerInvariant()] -ne [int]$AsrRules[$_] }) {
+        foreach ($id in $changed | Where-Object { $current[$_] -ne [int]$AsrRules[$_] }) {
             Write-Warning "ASR rule $id did not apply (Tamper Protection?)"
             $failed.Add($id)
         }
@@ -1318,7 +1284,7 @@ function Get-LocalPasswordPolicy {
         $text = Get-Content -LiteralPath $exportPath -Raw -Encoding Unicode
     }
     finally {
-        Remove-Item -LiteralPath $exportPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $exportPath -Force -ErrorAction SilentlyContinue -WhatIf:$false
     }
 
     $length = [regex]::Match($text, '(?m)^MinimumPasswordLength\s*=\s*(\d+)')
@@ -1371,28 +1337,53 @@ function Set-PasswordPolicy {
     Write-Output "Set: net accounts $($netArgs -join ' ')"
 }
 
+function Get-AuditSetting {
+    # Maps each subcategory GUID to its setting (bit 1: success, bit 2: failure). Only the backup
+    # file has it as a number; "auditpol /get" prints text in the Windows language.
+    $backupPath = Join-Path $env:TEMP "windows_setup_audit_$([guid]::NewGuid().ToString('N')).csv"
+    try {
+        & auditpol.exe /backup "/file:$backupPath" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "auditpol /backup failed (exit code $LASTEXITCODE)"
+        }
+        $lines = @(Get-Content -LiteralPath $backupPath -Encoding Default)
+    }
+    finally {
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue -WhatIf:$false
+    }
+
+    $settings = @{}
+    foreach ($line in $lines) {
+        # The system-wide rows come first; later rows for the same GUID are per-user overrides.
+        if ($line -match '(\{[0-9A-Fa-f-]{36}\}),.*,(\d+)\s*$' -and -not $settings.ContainsKey($Matches[1])) {
+            $settings[$Matches[1]] = [int]$Matches[2]
+        }
+    }
+    $settings
+}
+
 function Set-AuditPolicy {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
+    $settings = Get-AuditSetting
     $failed = [System.Collections.Generic.List[string]]::new()
     foreach ($subcategory in $AuditSubcategories) {
         try {
-            $csv = & auditpol.exe /get "/subcategory:$($subcategory.Guid)" /r
-            if ($LASTEXITCODE -ne 0) {
-                throw "auditpol /get failed (exit code $LASTEXITCODE)"
+            if (-not $settings.ContainsKey($subcategory.Guid)) {
+                throw 'missing from the auditpol backup'
             }
-            $setting = [string](($csv | Where-Object { $_ } | ConvertFrom-Csv).'Inclusion Setting')
+            $setting = $settings[$subcategory.Guid]
 
             $enable = [System.Collections.Generic.List[string]]::new()
-            if ($subcategory.Success -and $setting -notmatch 'Success') {
+            if ($subcategory.Success -and -not ($setting -band 1)) {
                 $enable.Add('success')
             }
-            if ($subcategory.Failure -and $setting -notmatch 'Failure') {
+            if ($subcategory.Failure -and -not ($setting -band 2)) {
                 $enable.Add('failure')
             }
             if ($enable.Count -eq 0) {
-                Write-Output "Already set: audit $($subcategory.Name) ($setting)"
+                Write-Output "Already set: audit $($subcategory.Name)"
                 continue
             }
             if (-not $PSCmdlet.ShouldProcess($subcategory.Name, "Enable $($enable -join ' and ') auditing")) {
@@ -1633,7 +1624,7 @@ function Import-ShutUp10Config {
         if ($process.ExitCode -ne 0) {
             throw "OOSU10.exe exited with code $($process.ExitCode)"
         }
-        Write-Output "Imported $configPath with O&O ShutUp10++ $((Get-Item -LiteralPath $exe).VersionInfo.FileVersion)"
+        Write-Output "Imported $configPath with O&O ShutUp10++ $($versionInfo.FileVersion)"
     }
     finally {
         try {
