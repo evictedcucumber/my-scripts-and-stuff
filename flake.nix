@@ -15,8 +15,6 @@
       pkgs = import nixpkgs {
         inherit system;
         overlays = [my-nixpkgs.overlays.default];
-
-        config.allowUnfree = true;
       };
     in {
       devShells.default = pkgs.mkShell {
@@ -24,6 +22,8 @@
         packages = with pkgs; [
           gh
           git
+          git-lfs
+          just
           lefthook
           p7zip
           powershell
@@ -31,7 +31,7 @@
           util-linux
         ];
         shellHook = ''
-          if git rev-parse --git-dir >/dev/null 2>&1; then lefthook install; fi
+          if git rev-parse --git-dir >/dev/null 2>&1; then lefthook install >/dev/null; fi
         '';
       };
     });
