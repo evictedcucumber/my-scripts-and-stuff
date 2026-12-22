@@ -40,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     -*)
       echo "Error: unknown option: $1" >&2
       usage >&2
-      exit 1
+      exit 2
       ;;
     *)
       break
@@ -51,7 +51,7 @@ done
 if [[ $# -gt 0 ]]; then
   echo "Error: unexpected argument: $1" >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
 for cmd in nix git; do
@@ -111,7 +111,6 @@ if [[ -n "${DIRENV_DIR:-}" ]] && command -v direnv >/dev/null 2>&1; then
   fi
 fi
 
-git add -- flake.lock
 git commit -m "chore(flake): sync $(date +%F)" -- flake.lock
 
 echo "Committed flake.lock (not pushed)."
