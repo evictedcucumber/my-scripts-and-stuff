@@ -4,25 +4,20 @@
     archive named YYYY-MM-DD.7z.
 
 .DESCRIPTION
-    Archives the contents of the given directory recursively, with names stored
-    relative to it, so archiving C:\projects\foo puts "bar\baz" at the archive
-    root, not "foo\bar\baz". Uses 7-Zip's strongest lossless settings:
-    max-compression, solid, encrypted headers.
+    Uses 7-Zip's strongest lossless settings.
 
-    Prompts for a password (twice, must not be empty) and encrypts the
-    archive's contents and file names with it. The password is passed to 7-Zip
-    on stdin, never on the command line.
+    Names are stored relative to the directory, so archiving C:\projects\foo
+    puts "bar\baz" at the archive root, not "foo\bar\baz". Symbolic links and
+    junctions are stored as links, not followed.
 
-    The archive is named <YYYY-MM-DD>.7z using today's local date. If that name
-    already exists a _2, _3, ... suffix is added, unless -Force is given.
+    Prompts twice for a password, which encrypts both contents and file names.
 
-    The archive is first written under a temporary name next to the target and
-    verified with `7z t`. Only then is it moved into place (replacing an
-    existing archive with -Force). On any failure the temporary file is deleted
-    and an existing archive is left untouched. A 7-Zip warning (exit 1, e.g.
-    locked files skipped) counts as a failure.
+    The archive is named after today's local date. If that name already exists
+    a _2, _3, ... suffix is added, unless -Force is given.
 
-    Symbolic links and junctions are stored as links (7-Zip -snl), not followed.
+    The archive is verified before it is moved into place. On any failure,
+    including a 7-Zip warning (e.g. locked files skipped), nothing is kept and
+    an existing archive is left untouched.
 
     Supports -WhatIf and -Confirm.
 
@@ -123,7 +118,7 @@ function Resolve-SevenZip {
 
 $sevenZip = Resolve-SevenZip
 if (-not $sevenZip) {
-    Write-Error "7-Zip not found. Install it from https://www.7-zip.org and install it under %ProgramFiles%\7-Zip or put 7z(.exe) on PATH."
+    Write-Error "7-Zip not found. Install it from https://www.7-zip.org into %ProgramFiles%\7-Zip, or put 7z(.exe) on PATH."
     exit 1
 }
 
@@ -178,15 +173,13 @@ if (($DestinationDirectory + '\').StartsWith($sourcePath.TrimEnd('\') + '\', [St
 $dateStamp = Get-Date -Format 'yyyy-MM-dd'
 $archivePath = Join-Path $DestinationDirectory "$dateStamp.7z"
 
-if (Test-Path -LiteralPath $archivePath) {
-    if (-not $Force) {
-        $suffix = 2
-        do {
-            $archivePath = Join-Path $DestinationDirectory ('{0}_{1}.7z' -f $dateStamp, $suffix)
-            $suffix++
-        } while (Test-Path -LiteralPath $archivePath)
-        Write-Warning "An archive for $dateStamp already exists; using $(Split-Path -Leaf $archivePath)."
-    }
+if ((Test-Path -LiteralPath $archivePath) -and -not $Force) {
+    $suffix = 2
+    do {
+        $archivePath = Join-Path $DestinationDirectory ('{0}_{1}.7z' -f $dateStamp, $suffix)
+        $suffix++
+    } while (Test-Path -LiteralPath $archivePath)
+    Write-Warning "An archive for $dateStamp already exists; using $(Split-Path -Leaf $archivePath)."
 }
 
 # Same folder as the target so the final Move-Item is a rename, not a copy.
