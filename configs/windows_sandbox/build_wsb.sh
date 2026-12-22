@@ -4,7 +4,7 @@
 # base64) in its LogonCommand, so the .wsb is self-contained and runs from any
 # folder (Windows Sandbox doesn't support relative <HostFolder> paths).
 #
-# Requirements: bash, gzip, base64, tr, diff, mktemp
+# Requirements: bash, gzip, base64, tr, diff, mktemp, grep, sed, head
 #
 set -euo pipefail
 
@@ -15,7 +15,7 @@ MAX_LOGON_COMMAND=8000 # cmd's limit is 8191 characters
 
 usage() {
   cat <<'EOF'
-Usage: build_wsb.sh [--check]
+Usage: build_wsb.sh [--check] [-h|--help]
 
 Regenerate windows_sandbox.wsb from sandbox_setup.ps1. The script is gzipped and
 base64-encoded into the LogonCommand, which decodes it to %TEMP% inside the
@@ -45,20 +45,16 @@ while [[ $# -gt 0 ]]; do
     -*)
       echo "Error: unknown option: $1" >&2
       usage >&2
-      exit 1
+      exit 2
       ;;
-    *)
-      echo "Error: unexpected argument: $1" >&2
-      usage >&2
-      exit 1
-      ;;
+    *) break ;;
   esac
   shift
 done
 if [[ $# -gt 0 ]]; then
   echo "Error: unexpected argument: $1" >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
 for cmd in base64 gzip tr diff mktemp; do

@@ -9,20 +9,11 @@
     .wsb. Do not run it on a real machine: it changes the current user's theme
     and region and installs system packages.
 
-    Steps, in order. A failing step is reported and skipped, and the rest still
-    run:
-      1. Dark mode: sets AppsUseLightTheme / SystemUsesLightTheme to 0 under
-         HKCU\...\Themes\Personalize.
-      2. winget: installs the Microsoft.WinGet.Client module from PSGallery and
-         bootstraps winget with Repair-WinGetPackageManager -AllUsers. This is
-         the method Microsoft documents for Windows Sandbox.
-      3. Microsoft Store: downloads ThioJoe's Install-Microsoft-Store.ps1 at a
-         pinned commit, checks its SHA256, and runs it. That script fetches the
-         Store and its dependencies straight from Microsoft's Windows Update
-         delivery service and installs them with Add-AppxPackage. It also sets
-         the region to US, because the Store won't work with the sandbox's
-         default "World" region.
-      4. Restarts explorer.exe so the taskbar and Start pick up dark mode.
+    Turns on dark mode, installs winget, installs the Microsoft Store with
+    ThioJoe's Install-Microsoft-Store.ps1 (pinned and hash-checked), and restarts
+    Explorer. The Store script also sets the region to US, because the Store
+    won't work with the sandbox's default "World" region. A failing step is
+    reported and the rest still run.
 
     The output is also logged to the desktop as sandbox_setup.log.
 
@@ -42,10 +33,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar on
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
 # Pinned so the downloaded script can't change underneath us. When bumping the
 # commit, re-check the script and update the hash: download the file at the
 # pinned commit URL below and run
@@ -59,10 +46,6 @@ $StoreScriptUrl = "https://raw.githubusercontent.com/ThioJoe/Windows-Sandbox-Too
 $WinGetClientVersion = '1.29.380'
 
 $LogPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'sandbox_setup.log'
-
-# ---------------------------------------------------------------------------
-# Steps
-# ---------------------------------------------------------------------------
 
 function Enable-DarkMode {
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
@@ -94,7 +77,7 @@ function Install-MicrosoftStore {
     $installer = Join-Path $scratch 'Install-Microsoft-Store.ps1'
 
     Invoke-WebRequest -Uri $StoreScriptUrl -OutFile $installer -UseBasicParsing -TimeoutSec 60
-    $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
+    $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
     if ($hash -ne $StoreScriptSha256) {
         throw "Install-Microsoft-Store.ps1 hash mismatch: expected $StoreScriptSha256, got $hash"
     }
@@ -107,7 +90,7 @@ function Install-MicrosoftStore {
     $proc = Start-Process -FilePath powershell.exe -Wait -PassThru -NoNewWindow -WorkingDirectory $scratch `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
         -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$installer`"")
-    Get-Content -Path $stdout, $stderr -ErrorAction SilentlyContinue | Write-Output
+    Get-Content -LiteralPath $stdout, $stderr -ErrorAction SilentlyContinue | Write-Output
     if ($proc.ExitCode -ne 0) {
         throw "Install-Microsoft-Store.ps1 exited with $($proc.ExitCode)"
     }
@@ -128,10 +111,6 @@ function Invoke-ExplorerRestart {
         Start-Process explorer.exe
     }
 }
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 Start-Transcript -Path $LogPath -Append | Out-Null
 
