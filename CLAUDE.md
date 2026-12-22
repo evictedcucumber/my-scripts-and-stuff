@@ -26,13 +26,12 @@ scripts/
   setup/
     windows_setup.ps1   # sets up a Windows host: features, winget, tweaks, O&O ShutUp10++; -WhatIf
   wsl/
-    attach_yubikey.ps1                 # attaches a YubiKey to WSL via usbipd-win
-    copy_to_downloads.sh               # copies a WSL file/dir to the Windows user's Downloads folder
-    register_yubikey_attach_task.ps1   # registers a Scheduled Task that runs attach_yubikey.ps1 on USB connect
+    copy_to_downloads.sh   # copies a WSL file/dir to the Windows user's Downloads folder
+tests/                   # assert-style self-checks, one per tested script; run by `just test`
 ```
 
 New scripts go in `scripts/<category>/`, named `snake_case.sh` (or `snake_case.ps1`
-for Windows-only scripts, e.g. WSL/usbipd helpers that must run on the Windows
+for Windows-only scripts, e.g. maintenance helpers that must run on the Windows
 side). Each script should be runnable directly (`./scripts/<category>/name.sh`),
 self-contained, and list its own requirements in a header comment - there is no
 shared lib/framework here.
@@ -51,27 +50,36 @@ conventions for writing/maintaining scripts, not how to use them.
 ## Dev environment
 
 This repo is a Nix flake (`flake.nix`) providing a devShell with the tools these
-scripts depend on (`gh`, `git`, `lefthook`, `p7zip`, `powershell`, `shellcheck`, ...).
+scripts depend on (`gh`, `git`, `just`, `lefthook`, `p7zip`, `powershell`, `shellcheck`, ...).
 `.envrc` uses direnv (`use flake`) to load it automatically on `cd`.
 
 - Add a script's runtime dependencies to `devShells.default.packages` in
   [flake.nix](flake.nix) when introducing a new tool.
-- The devShell's `shellHook` runs `lefthook install`, wiring up the git hooks
-  defined in [lefthook.yml](lefthook.yml) automatically on `cd` (via direnv).
-  Those hooks run `shellcheck -x` on staged `*.sh` files and
-  `Invoke-ScriptAnalyzer` on staged `*.ps1` files at `pre-commit` (plus
-  `build_wsb.sh --check` when `configs/windows_sandbox/` changes), mirroring the
-  `shellcheck`/`psscriptanalyzer`/`windows_sandbox_wsb` CI workflows in `.github/workflows/` so lint
-  failures surface locally before a push triggers CI. The hooks refuse a staged
-  file that also has unstaged changes. Update `lefthook.yml`
-  alongside those workflows if the CI checks change.
+- [justfile](justfile) holds the project's commands: `just check` runs `just lint`
+  and `just test`, and `just build-wsb` regenerates the `.wsb`.
+- The devShell's `shellHook` runs `lefthook install`, wiring up the git hooks in
+  [lefthook.yml](lefthook.yml). `pre-commit` lints only the staged files
+  (`shellcheck -x`, `Invoke-ScriptAnalyzer`, and `build_wsb.sh --check` when
+  `configs/windows_sandbox/` changes) and refuses a staged file that also has
+  unstaged changes. `pre-push` runs `just check`.
+- The CI workflows in `.github/workflows/` run the same lint checks on `scripts/`
+  and `configs/`, not `tests/`. Update them alongside `lefthook.yml` and the
+  `justfile` when those checks change.
+- Give non-trivial logic a small self-check in `tests/<script>.sh` or `.ps1`: plain
+  asserts, no test framework, never touching the real system or repo.
+
+## Standards for every script
+
+- Source is ASCII only, with LF line endings: Windows PowerShell 5.1 reads a
+  BOM-less file as ANSI and corrupts anything else.
+- Validate dependencies, arguments and the output location before the first
+  expensive or destructive step.
+- Never overwrite or delete existing user data without `--force` / `-Force`, and
+  document destructive or system-wide side effects in the help.
+- Exit 0 only on success. Finding nothing to do is success.
+- Suppress a linter finding only on the smallest scope, with the reason next to it.
 
 ## Bash standards
-
-The "Bash standards" and "PowerShell standards" sections below are a condensed
-summary. The full rules, with stable IDs (`GEN-`, `SH-`, `PS-`), live in
-[docs/standards/](docs/standards/README.md); change them there first and keep
-these summaries in step.
 
 Every script here should follow these conventions (matches the existing scripts):
 
@@ -95,10 +103,11 @@ Every script here should follow these conventions (matches the existing scripts)
   a step like that needs per-command failure handling, put it in a function with
   an explicit `|| return 1` / `|| exit 1` on each command (see `prepare_repo` in
   `github_backup.sh`), not a bare `set -e`.
-- Put `--` before paths from variables or user input (SH-17); print variable
-  data with `printf '%s\n'`, not `echo` (SH-16).
+- Put `--` before paths from variables or user input; print variable
+  data with `printf '%s\n'`, not `echo`.
 - Quote all variable expansions unless intentionally relying on word-splitting/glob.
-- `echo "Error: ..." >&2` + `exit 1` for fatal errors; keep going and collect
+- `echo "Error: ..." >&2` + `exit 1` for fatal errors, `exit 2` with the usage text for
+  bad options or arguments; keep going and collect
   failures into a `FAILED=()` array for per-item operations in a loop (see
   `github_backup.sh`), printing a summary at the end instead of aborting the whole
   run on one failure.
@@ -110,19 +119,18 @@ For the rare Windows-only script (`.ps1`):
 - Comment-based help block (`.SYNOPSIS`/`.DESCRIPTION`/`.NOTES`) at the top, with
   requirements listed under `.NOTES` - the PowerShell equivalent of the bash header
   comment.
-- Source is ASCII only (GEN-10); target Windows PowerShell 5.1, no 7-only syntax
-  (PS-01).
-- Use `-LiteralPath` for paths from variables (PS-30) and state `-Encoding`
-  explicitly when writing text (PS-32).
+- Target Windows PowerShell 5.1, no 7-only syntax.
+- Use `-LiteralPath` for paths from variables and state `-Encoding`
+  explicitly when writing text.
 - `Set-StrictMode -Version Latest` and `$ErrorActionPreference = 'Stop'` near the
   top, mirroring `set -euo pipefail`.
-- `#Requires -RunAsAdministrator` when the script needs elevation (e.g. `usbipd`).
+- `#Requires -RunAsAdministrator` when the script needs elevation (e.g. `powercfg`).
 - `Write-Output`/`Write-Warning`/`Write-Error` over `Write-Host`, so output stays
   pipeline/redirect-friendly (matches `PSScriptAnalyzer`'s `PSAvoidUsingWriteHost`).
-- Check `$LASTEXITCODE` after calling external commands (`usbipd`, etc.) rather than
+- Check `$LASTEXITCODE` after calling external commands (`winget`, etc.) rather than
   assuming success.
 - Lint with `Invoke-ScriptAnalyzer` (PSScriptAnalyzer module) before committing, the
   PowerShell analogue of `shellcheck`. PSScriptAnalyzer is not in the flake
-  devShell (it isn't cleanly packaged in nixpkgs) - both the `psscriptanalyzer`
-  lefthook hook and the CI workflow `Install-Module` version 1.25.0 on
+  devShell (it isn't cleanly packaged in nixpkgs) - both `just psscriptanalyzer`
+  (used by the lefthook hook) and the CI workflow `Install-Module` version 1.25.0 on
   demand into the user/CI PowerShell module path.

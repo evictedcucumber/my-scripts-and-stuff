@@ -2,9 +2,7 @@
 
 A repository with all my scripts. Each one is standalone, and its help
 (`--help` for bash, `Get-Help <path> -Full` for PowerShell) lists its options and
-requirements. See [CLAUDE.md](CLAUDE.md) for repo layout and conventions, and
-[docs/standards/](docs/standards/README.md) for the rules every script must
-follow.
+requirements. See [CLAUDE.md](CLAUDE.md) for repo layout and conventions.
 
 Getting started: clone the repo, then run `direnv allow` (or `nix develop`) to
 load the dev tools the bash scripts need (`flake.nix`, x86_64-linux).
@@ -113,36 +111,12 @@ folder.
 
 Help: `./scripts/wsl/copy_to_downloads.sh --help`
 
-## scripts/wsl/attach_yubikey.ps1 and register_yubikey_attach_task.ps1
-
-> **Superseded** by the `yubikey` fish function in nixos-config for manual
-> toggling. The auto-attach task causes a freeze on insert and keeps the key
-> from Windows whenever WSL is running. Remove it with
-> `register_yubikey_attach_task.ps1 -Remove` (elevated).
-
-`attach_yubikey.ps1` attaches a connected YubiKey to WSL via usbipd-win.
-`register_yubikey_attach_task.ps1` registers a Scheduled Task that runs it
-whenever a USB device is connected. Both run from an elevated PowerShell prompt.
-The task runs a copy installed in `%ProgramFiles%\yubikey_attach`, so re-run the
-register script after editing `attach_yubikey.ps1`.
-
-```powershell
-.\scripts\wsl\attach_yubikey.ps1
-.\scripts\wsl\register_yubikey_attach_task.ps1
-```
-
-Files left in `%USERPROFILE%\Documents\Scripts` by older versions are no longer
-used and can be deleted by hand.
-
-Help: `Get-Help .\scripts\wsl\attach_yubikey.ps1 -Full`,
-`Get-Help .\scripts\wsl\register_yubikey_attach_task.ps1 -Full`
-
 ## configs/windows_sandbox/windows_sandbox.wsb
 
 A Windows Sandbox config that sets up a fresh sandbox with dark mode, winget and
-the Microsoft Store. The Store step downloads a pinned third-party install
-script (SHA256-checked) and runs it, so the sandbox needs network access. It is self-contained: copy the `.wsb` anywhere on the
-Windows host and double-click it.
+the Microsoft Store. It is self-contained: copy the `.wsb` anywhere on the
+Windows host and double-click it. The Store step downloads and runs a pinned,
+SHA256-checked third-party script, so the sandbox needs network access.
 
 ```bash
 ./scripts/wsl/copy_to_downloads.sh --force configs/windows_sandbox/windows_sandbox.wsb
@@ -151,4 +125,10 @@ Windows host and double-click it.
 Requires Windows 11 with the Windows Sandbox feature enabled.
 
 The `.wsb` is generated: after editing `sandbox_setup.ps1`, run
-`configs/windows_sandbox/build_wsb.sh` and commit both files.
+`just build-wsb` and commit both files.
+
+Help: `./configs/windows_sandbox/build_wsb.sh --help`
+
+## Checks
+
+`just check` runs the lint checks and the tests.
