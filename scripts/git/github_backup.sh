@@ -1,29 +1,14 @@
 #!/usr/bin/env bash
 #
-# Backs up all GitHub repos (public and private) of one or more users/orgs into
-# a single password-encrypted 7z archive, one top-level <owner>/ folder each.
-# Repos are normal clones with full history and a local branch per remote branch.
+# Backs up all GitHub repos of OWNERS into one encrypted 7z archive (see --help).
 #
-# Validates gh access and the repo counts before cloning, and aborts with every
-# problem listed if anything is missing.
+# Git traffic always goes over HTTPS with gh credentials, never SSH, whatever gh's
+# git_protocol is.
 #
-# All git traffic goes over HTTPS using gh's credentials (never SSH), whatever
-# gh's git_protocol setting is.
-#
-# Git LFS objects are fetched when git-lfs is installed;
-# submodules are fetched best effort. Both only warn when they fail. Symlinks
-# are stored as links, not followed. The archive is built under a temporary
-# name and only renamed once it passes `7z t`.
-#
-# Requirements: gh (authenticated), git, 7z, setsid (util-linux);
-#               git-lfs (optional, for repos that use LFS)
+# Requirements: gh (authenticated), git, 7z, setsid (util-linux); git-lfs (optional)
 #
 set -euo pipefail
 umask 077
-
-# ---------------------------------------------------------------------------
-# Arguments
-# ---------------------------------------------------------------------------
 
 usage() {
   cat <<'EOF'
@@ -37,11 +22,9 @@ not arguments.
 Environment:
   OWNERS              GitHub users/orgs to back up, space/newline separated
                       (default: evictedcucumber Zezura-Archive).
-  OWNER               Single owner; used only when OWNERS is unset.
   OUTPUT_DIR          Where the archive is written (default: current directory);
                       created if missing.
-  GH_BACKUP_IGNORE    Extra "owner/name" repos to skip (space/newline separated).
-                      The permanent skip list is IGNORE_LIST in the script.
+  GH_BACKUP_IGNORE    "owner/name" repos to skip (space/newline separated).
 
 Before cloning it checks that gh can see everything: token scopes, org
 membership/SSO, and listed vs reported repo counts. Every problem is listed and
@@ -49,10 +32,11 @@ the run aborts; for org access try `gh auth refresh -s read:org`. It also aborts
 if the archive (github-backup-<UTC timestamp>.7z) already exists. At most 5000
 repos per owner are listed (a warning is printed if the limit is hit).
 Owners must match [A-Za-z0-9-]+; duplicates are ignored (case-insensitive), and
-the ignore list is case-insensitive.
+GH_BACKUP_IGNORE matches case-insensitively.
 
-Git LFS objects (all of them) are fetched when git-lfs is installed. Submodules are fetched over HTTPS only. A failure in either is a
-warning listed at the end, not a failed repo. Symlinks are stored as links.
+Git LFS objects (all of them) are fetched when git-lfs is installed.
+Submodules are fetched over HTTPS only. A failure in either is a warning
+listed at the end, not a failed repo. Symlinks are stored as links.
 
 The archive is created with mode 600 under a temporary name, verified with
 `7z t`, and only then renamed to its final name.
@@ -80,7 +64,7 @@ while [[ $# -gt 0 ]]; do
     -*)
       echo "Error: unknown option: $1" >&2
       usage >&2
-      exit 1
+      exit 2
       ;;
     *)
       break
@@ -91,21 +75,14 @@ done
 if [[ $# -gt 0 ]]; then
   echo "Error: unexpected argument: $1 (this script takes no arguments)." >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
-# A lone OWNER is honoured when OWNERS is unset (backwards compatibility).
 DEFAULT_OWNERS=(evictedcucumber Zezura-Archive)
 
 if [[ -n "${OWNERS:-}" ]]; then
   # -d '' makes read span newlines; it returns non-zero at EOF (no NUL).
   read -r -d '' -a OWNER_LIST <<< "$OWNERS" || true
-elif [[ -n "${OWNER:-}" ]]; then
-  OWNER_LIST=("$OWNER")
 else
   OWNER_LIST=("${DEFAULT_OWNERS[@]}")
 fi
@@ -133,19 +110,13 @@ OWNER_LIST=("${unique_owners[@]}")
 
 # Repos to skip, as "owner/name".
 IGNORE_LIST=()
-
 if [[ -n "${GH_BACKUP_IGNORE:-}" ]]; then
-  read -r -d '' -a _extra_ignore <<< "$GH_BACKUP_IGNORE" || true
-  IGNORE_LIST+=("${_extra_ignore[@]}")
+  read -r -d '' -a IGNORE_LIST <<< "$GH_BACKUP_IGNORE" || true
 fi
 
 OUTPUT_DIR="${OUTPUT_DIR:-$PWD}"
 TIMESTAMP="$(date -u +%Y%m%d-%H%M%SZ)"
 ARCHIVE_NAME="github-backup-${TIMESTAMP}.7z"
-
-# ---------------------------------------------------------------------------
-# Sanity checks
-# ---------------------------------------------------------------------------
 
 for cmd in gh git 7z setsid; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -181,10 +152,6 @@ if [[ -e "$ARCHIVE_PATH" ]]; then
   exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# Archive password (asked up front, before the slow clone loop)
-# ---------------------------------------------------------------------------
-
 if ! IFS= read -r -s -p "Archive password: " ARCHIVE_PASSWORD </dev/tty; then
   echo >&2
   echo "Error: could not read the archive password (no terminal?)." >&2
@@ -210,7 +177,6 @@ if [[ "$ARCHIVE_PASSWORD" != "$password_confirm" ]]; then
 fi
 unset password_confirm
 
-# ---------------------------------------------------------------------------
 # Git transport: always HTTPS, authenticated by gh
 #
 # Never SSH, so no SSH key (or hardware-key PIN/touch prompt) is needed. Set via
@@ -219,7 +185,6 @@ unset password_confirm
 # github.com, and SSH-style github.com URLs (e.g. in .gitmodules) become HTTPS.
 # Only the https transport is allowed (so a submodule cannot use file:// or
 # ssh://), and a transfer below 1000 B/s for 60 s is aborted instead of hanging.
-# ---------------------------------------------------------------------------
 
 export GIT_CONFIG_COUNT=8
 export GIT_CONFIG_KEY_0='credential.https://github.com.helper'
@@ -241,10 +206,6 @@ export GIT_CONFIG_VALUE_7='60'
 
 # Never fall back to an interactive username/password prompt.
 export GIT_TERMINAL_PROMPT=0
-
-# ---------------------------------------------------------------------------
-# Validate gh access (problems are collected in ACCESS_ERRORS and reported together)
-# ---------------------------------------------------------------------------
 
 echo "Validating gh access..."
 
@@ -331,10 +292,6 @@ if [[ ${#ACCESS_ERRORS[@]} -gt 0 ]]; then
 fi
 
 echo "gh access OK (logged in as $AUTH_USER${TOKEN_SCOPES:+, scopes: $TOKEN_SCOPES})."
-
-# ---------------------------------------------------------------------------
-# Build repo list
-# ---------------------------------------------------------------------------
 
 REPO_LIMIT=5000
 ALL_REPOS=()
@@ -432,10 +389,6 @@ if [[ ${#REPOS[@]} -eq 0 ]]; then
   exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Temp directory
-# ---------------------------------------------------------------------------
-
 WORKDIR="$(mktemp -d -t gh-backup.XXXXXXXX)"
 echo "Using temp dir: $WORKDIR"
 
@@ -459,13 +412,11 @@ WARNINGS=()
 PREP_SUBMODULES=2
 PREP_LFS=4
 
-# ---------------------------------------------------------------------------
 # Prepare a single cloned repo: fetch every tag, materialise a local branch
 # for every remote branch, pull in submodules and LFS objects.
 #
 # Runs in a subshell so `cd` stays scoped. Each critical step needs `|| exit 1`
 # because `set -e` is off inside a function called as an `if !` condition.
-# ---------------------------------------------------------------------------
 
 prepare_repo() {
   (
@@ -526,10 +477,6 @@ prepare_repo() {
   )
 }
 
-# ---------------------------------------------------------------------------
-# Clone repos
-# ---------------------------------------------------------------------------
-
 for repo in "${REPOS[@]}"; do
   # "owner/name" -> <owner>/<name>/, so same-named repos of different owners cannot collide.
   dest="${WORKDIR}/${repo}"
@@ -561,10 +508,6 @@ for repo in "${REPOS[@]}"; do
   fi
 done
 
-# ---------------------------------------------------------------------------
-# Failed repos and warnings summary
-# ---------------------------------------------------------------------------
-
 if [[ ${#WARNINGS[@]} -gt 0 ]]; then
   echo >&2
   echo "Backed up, but incomplete:" >&2
@@ -582,10 +525,6 @@ if [[ ${#FAILED[@]} -eq ${#REPOS[@]} ]]; then
   echo "Error: every repo failed; not creating an archive." >&2
   exit 1
 fi
-
-# ---------------------------------------------------------------------------
-# Create + verify archive
-# ---------------------------------------------------------------------------
 
 echo
 echo "Creating archive: $ARCHIVE_PATH"
