@@ -10,7 +10,8 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help] [--]
+Usage: prune_merged.sh [-b|--base BRANCH] [-n|--dry-run] [-y|--yes] [-h|--help]
+                       [--]
 
 Remove clean, merged worktrees and delete merged local branches in the current
 git repo. Run from anywhere inside the repo. Prints the plan and asks before
@@ -20,25 +21,32 @@ A branch counts as merged when it is an ancestor of the base (regular or
 fast-forward merge), when all its commits' patches are already in the base
 (rebase merge), or when its combined diff matches one base commit (squash
 merge). If origin/BASE exists, merged into that counts too. A branch with no
-commits of its own yet (its reflog holds only creation or rename entries, not from a remote branch) is never merged,
-so new branches survive. A worktree is removed only if it is merged, clean (no
-staged, unstaged or untracked changes; gitignored files go with it), unlocked,
-has no operation in progress, holds no other worktree, is not on the base
-branch, and is neither the main worktree nor the current one. The plan lists the gitignored paths that
-go with a worktree. A branch is deleted only if merged and not checked out in a
+commits of its own yet (its reflog holds only creation or rename entries, and
+it was not created from a remote branch) is never merged, so new branches
+survive.
+
+A worktree is removed only if it is merged, clean (no staged, unstaged or
+untracked changes; gitignored files go with it), unlocked, has no operation in
+progress, holds no other worktree, is not on the base branch, and is neither the
+main worktree nor the current one. The plan lists the gitignored paths that go
+with a worktree. A branch is deleted only if merged and not checked out in a
 kept worktree. Worktrees whose directory is missing (for example an unmounted
 drive) are kept and reported; run `git worktree prune` yourself for those. The
 base branch is never touched.
 
 Everything is re-checked after confirmation; anything that changed since the
-plan is not touched and counts as a failure. Deleted branches are reported with their old SHA.
-Exits 1 on any failure, on "no" at the prompt, or if stdin is not a terminal and -y is
-not given.
+plan is not touched and counts as a failure. Deleted branches are reported with
+their old SHA.
+
+Exit status: 0 on success or nothing to do; 1 on any failure, on "no" at the
+prompt, or if stdin is not a terminal and -y is not given; 2 on bad options or
+arguments.
 
 Requirements: git 2.36+.
 
 Options:
   -b, --base BRANCH  Local branch to check merges against (default: main).
+                     --base=BRANCH works too.
   -n, --dry-run      Print the plan and exit without changing anything.
   -y, --yes          Don't ask for confirmation (required when stdin is not a
                      terminal).
@@ -55,7 +63,8 @@ while [[ $# -gt 0 ]]; do
     -b | --base)
       if [[ $# -lt 2 ]]; then
         echo "Error: $1 needs a branch name" >&2
-        exit 1
+        usage >&2
+        exit 2
       fi
       BASE="$2"
       shift 2
@@ -83,7 +92,7 @@ while [[ $# -gt 0 ]]; do
     -*)
       echo "Error: unknown option: $1" >&2
       usage >&2
-      exit 1
+      exit 2
       ;;
     *)
       break
@@ -94,7 +103,7 @@ done
 if [[ $# -gt 0 ]]; then
   echo "Error: unexpected argument: $1" >&2
   usage >&2
-  exit 1
+  exit 2
 fi
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
@@ -143,14 +152,6 @@ no_commits_yet() {
   return 0
 }
 
-unmerged_reason() {
-  if no_commits_yet "$1"; then
-    echo "no commits yet"
-  else
-    echo "not merged into $BASE"
-  fi
-}
-
 # merged_into REF TARGET: ancestor of TARGET, or all patches already in it, or
 # squash-equivalent. Sets MERGED_HOW on success.
 merged_into() {
@@ -185,11 +186,17 @@ merged_into() {
   MERGED_HOW="squash-equivalent in ${target#refs/*/}"
 }
 
-# Sets MERGED_HOW to the first target the ref is merged into.
+# Sets MERGED_HOW to the first target the ref is merged into; on failure sets
+# UNMERGED_REASON.
 MERGED_HOW=""
+UNMERGED_REASON=""
 is_merged() {
   local target
-  no_commits_yet "$1" && return 1
+  if no_commits_yet "$1"; then
+    UNMERGED_REASON="no commits yet"
+    return 1
+  fi
+  UNMERGED_REASON="not merged into $BASE"
   for target in "${TARGETS[@]}"; do
     merged_into "$1" "$target" && return 0
   done
@@ -286,7 +293,7 @@ consider_worktree() {
   wt_ref="$wt_head"
   [[ -n "$wt_branch" ]] && wt_ref="refs/heads/$wt_branch"
   if ! is_merged "$wt_ref"; then
-    keep_worktree "$label: $(unmerged_reason "$wt_ref")" "$kept"
+    keep_worktree "$label: $UNMERGED_REASON" "$kept"
     return 0
   fi
 
@@ -352,7 +359,7 @@ for ref in "${BRANCHES[@]}"; do
     continue
   fi
   if ! is_merged "$ref"; then
-    SKIPPED+=("branch $branch: $(unmerged_reason "$ref")")
+    SKIPPED+=("branch $branch: $UNMERGED_REASON")
     continue
   fi
   BR_NOTE["$branch"]="$MERGED_HOW"
