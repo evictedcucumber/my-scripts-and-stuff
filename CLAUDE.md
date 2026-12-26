@@ -27,7 +27,6 @@ scripts/
     windows_setup.ps1   # sets up a Windows host: features, winget, tweaks, O&O ShutUp10++; -WhatIf
   wsl/
     copy_to_downloads.sh   # copies a WSL file/dir to the Windows user's Downloads folder
-tests/                   # assert-style self-checks, one per tested script; run by `just test`
 ```
 
 New scripts go in `scripts/<category>/`, named `snake_case.sh` (or `snake_case.ps1`
@@ -55,18 +54,18 @@ scripts depend on (`gh`, `git`, `just`, `lefthook`, `p7zip`, `powershell`, `shel
 
 - Add a script's runtime dependencies to `devShells.default.packages` in
   [flake.nix](flake.nix) when introducing a new tool.
-- [justfile](justfile) holds the project's commands: `just check` runs `just lint`
-  and `just test`, and `just build-wsb` regenerates the `.wsb`.
+- [justfile](justfile) holds the project's commands: `just lint` runs every
+  static check, and `just build-wsb` regenerates the `.wsb`.
 - The devShell's `shellHook` runs `lefthook install`, wiring up the git hooks in
   [lefthook.yml](lefthook.yml). `pre-commit` lints only the staged files
   (`shellcheck -x`, `Invoke-ScriptAnalyzer`, and `build_wsb.sh --check` when
   `configs/windows_sandbox/` changes) and refuses a staged file that also has
-  unstaged changes. `pre-push` runs `just check`.
+  unstaged changes. `pre-push` runs `just lint`.
 - The CI workflows in `.github/workflows/` run the same lint checks on `scripts/`
-  and `configs/`, not `tests/`. Update them alongside `lefthook.yml` and the
+  and `configs/`. Update them alongside `lefthook.yml` and the
   `justfile` when those checks change.
-- Give non-trivial logic a small self-check in `tests/<script>.sh` or `.ps1`: plain
-  asserts, no test framework, never touching the real system or repo.
+- This repo has no tests: don't add unit, integration, or self-check scripts. Only
+  static checks (formatting, linting, syntax, the generated `.wsb`) belong here.
 
 ## Standards for every script
 

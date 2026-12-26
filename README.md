@@ -131,4 +131,4 @@ Help: `./configs/windows_sandbox/build_wsb.sh --help`
 
 ## Checks
 
-`just check` runs the lint checks and the tests.
+`just lint` runs the lint checks.

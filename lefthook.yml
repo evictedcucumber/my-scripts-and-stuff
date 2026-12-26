@@ -22,5 +22,5 @@ pre-commit:
 
 pre-push:
   commands:
-    check:
-      run: just check
+    lint:
+      run: just lint

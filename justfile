@@ -5,29 +5,9 @@ set positional-arguments
 default:
     @just --list
 
-# Run lint and test
-check: lint test
-
 # Lint all tracked scripts and verify the generated .wsb
 lint: _shellcheck _psscriptanalyzer
     ./configs/windows_sandbox/build_wsb.sh --check
-
-# Run every tests/*.sh and tests/*.ps1; fail if any fails
-test:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    shopt -s nullglob
-    failed=()
-    for t in tests/*.sh; do
-        bash -- "$t" || failed+=("$t")
-    done
-    for t in tests/*.ps1; do
-        pwsh -NoProfile -NonInteractive -File "$t" || failed+=("$t")
-    done
-    if ((${#failed[@]})); then
-        printf 'FAILED: %s\n' "${failed[@]}" >&2
-        exit 1
-    fi
 
 # Regenerate windows_sandbox.wsb from sandbox_setup.ps1
 build-wsb:
